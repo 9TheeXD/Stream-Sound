@@ -15,7 +15,8 @@ use cpal::{BufferSize, SampleFormat, StreamConfig};
 use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -104,6 +105,11 @@ pub struct Engine {
     send_dests: Arc<RwLock<Vec<SocketAddr>>>,
     external_output: bool,
     mode: Arc<AtomicU8>,
+    /// Speaker to play on; `None` follows the system's default output.
+    output_device: Arc<RwLock<Option<String>>>,
+    /// Stream id this device is sending now (0 = none), so audio that comes
+    /// back to us from a loop is recognised and dropped.
+    own_stream: Arc<AtomicU32>,
 }
 
 fn random_u32() -> u32 {
@@ -147,7 +153,19 @@ impl Engine {
             send_dests: Arc::default(),
             external_output: cfg.external_output,
             mode: Arc::new(AtomicU8::new(mode_to_u8(cfg.mode))),
+            output_device: Arc::default(),
+            own_stream: Arc::default(),
         }
+    }
+
+    /// Pick the speaker by name (see [`list_outputs`]); `None` follows the
+    /// system default, also when that changes. Applies within a second.
+    pub fn set_output_device(&self, name: Option<String>) {
+        *self.output_device.write() = name.filter(|n| !n.is_empty());
+    }
+
+    pub fn output_device(&self) -> Option<String> {
+        self.output_device.read().clone()
     }
 
     /// This device's LAN addresses, the one other devices should use first.
@@ -187,6 +205,8 @@ impl Engine {
             self.play_local.clone(),
             self.forwarded.clone(),
             !self.external_output,
+            self.output_device.clone(),
+            self.own_stream.clone(),
         )?);
         self.receiving_flag.store(true, Ordering::Relaxed);
         Ok(())
@@ -312,7 +332,7 @@ impl Engine {
             Source::Input { name } => format!("{me} · {name}"),
             _ => me,
         };
-        self.sender = Some(Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone())?);
+        self.sender = Some(Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone(), self.own_stream.clone())?);
         Ok(())
     }
 
@@ -343,6 +363,39 @@ impl Engine {
 }
 
 // ---- receiver ----------------------------------------------------------------
+
+/// Which of the last 128 sequence numbers of one stream have arrived.
+#[derive(Default)]
+struct Seen {
+    newest: u32,
+    bits: u128, // bit i = newest - i
+    any: bool,
+}
+
+impl Seen {
+    /// True if `seq` was seen before (or is too old to tell); records it otherwise.
+    fn duplicate(&mut self, seq: u32) -> bool {
+        if !self.any {
+            *self = Seen { newest: seq, bits: 1, any: true };
+            return false;
+        }
+        let ahead = seq.wrapping_sub(self.newest);
+        if ahead != 0 && ahead < (1 << 31) {
+            // A newer packet; a huge jump means the sender restarted.
+            self.bits = if ahead >= 128 { 1 } else { (self.bits << ahead) | 1 };
+            self.newest = seq;
+            return false;
+        }
+        let back = self.newest.wrapping_sub(seq);
+        if back >= 128 {
+            return false; // far behind: a restart, let the jitter buffer decide
+        }
+        let bit = 1u128 << back;
+        let dup = self.bits & bit != 0;
+        self.bits |= bit;
+        dup
+    }
+}
 
 struct Receiver {
     stop: Arc<AtomicBool>,
@@ -376,6 +429,8 @@ impl Receiver {
         play_local: Arc<AtomicBool>,
         forwarded: Arc<AtomicU64>,
         own_output: bool,
+        output_device: Arc<RwLock<Option<String>>>,
+        own_stream: Arc<AtomicU32>,
     ) -> anyhow::Result<Receiver> {
         let sock = udp_socket(port)?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -391,7 +446,7 @@ impl Receiver {
                 // Restart the loop if anything inside ever panics.
                 while !stop.load(Ordering::Relaxed) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        net_loop(&sock, &mixer, &forward, &play_local, &forwarded, &stop)
+                        net_loop(&sock, &mixer, &forward, &play_local, &forwarded, &own_stream, &stop)
                     }));
                 }
             })?);
@@ -402,12 +457,16 @@ impl Receiver {
             threads.push(thread::Builder::new().name("ssnd-output".into()).spawn(move || {
                 crate::rt::boost_current_thread(crate::rt::Priority::Audio);
                 while !stop.load(Ordering::Relaxed) {
-                    match run_output(&mixer, &stop) {
-                        Ok(()) => *error.lock() = None,
-                        Err(e) => *error.lock() = Some(format!("{e:#}")),
-                    }
+                    // Ok = the speaker changed on purpose: reopen at once, no error.
+                    let wait = match run_output(&mixer, &stop, &error, &output_device) {
+                        Ok(()) => 50,
+                        Err(e) => {
+                            *error.lock() = Some(format!("{e:#}"));
+                            500
+                        }
+                    };
                     if !stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(500));
+                        thread::sleep(Duration::from_millis(wait));
                     }
                 }
             })?);
@@ -422,8 +481,10 @@ fn net_loop(
     forward: &RwLock<Vec<SocketAddr>>,
     play_local: &AtomicBool,
     forwarded: &AtomicU64,
+    own_stream: &AtomicU32,
     stop: &AtomicBool,
 ) {
+    let mut seen: HashMap<u32, (Seen, Instant)> = HashMap::new();
     let mut buf = [0u8; MAX_PACKET];
     let mut samples: Vec<f32> = Vec::with_capacity(4096);
     let mut last_gc = Instant::now();
@@ -432,6 +493,7 @@ fn net_loop(
             last_gc = Instant::now();
             let stale = mixer.lock().take_stale(STREAM_TIMEOUT);
             drop(stale); // freed here, not in the audio callback
+            seen.retain(|_, (_, t)| t.elapsed() < STREAM_TIMEOUT);
         }
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
@@ -439,6 +501,20 @@ fn net_loop(
         };
         let pkt = &mut buf[..n];
         let Some(h) = Header::parse(pkt) else { continue };
+
+        // Our own sound coming back round a loop, or a packet that already
+        // reached us by another path (A>B>C and A>C): neither is played or
+        // passed on again. This is what stops echoes between devices.
+        if h.stream_id == own_stream.load(Ordering::Relaxed) {
+            continue;
+        }
+        if h.kind == KIND_AUDIO {
+            let e = seen.entry(h.stream_id).or_insert((Seen::default(), Instant::now()));
+            e.1 = Instant::now();
+            if e.0.duplicate(h.seq) {
+                continue;
+            }
+        }
 
         // Daisy-chain: pass the packet on untouched (minus one hop) before
         // doing anything else, so each hop adds almost no delay.
@@ -490,7 +566,12 @@ fn net_loop(
 
 /// Plays the mixer until stopped or the device fails (then the caller rebuilds it).
 #[cfg(target_os = "linux")]
-fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()> {
+fn run_output(
+    mixer: &Arc<Mutex<Mixer>>,
+    stop: &AtomicBool,
+    error: &Mutex<Option<String>>,
+    _device: &RwLock<Option<String>>,
+) -> anyhow::Result<()> {
     // On Linux talk to PulseAudio/PipeWire directly: it paces us precisely and
     // avoids the ALSA compatibility layer, which can glitch at small buffers.
     use crate::pulse::{BufferAttr, Direction, Stream};
@@ -501,6 +582,7 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
     let attr = BufferAttr { tlength: bytes_per_ms * 15, minreq: bytes_per_ms * 5, ..BufferAttr::default_all() };
     let s = Stream::open(Direction::Playback, None, "playback", RATE, CH as u8, &attr)
         .map_err(|e| anyhow::anyhow!("cannot open speakers: {e}"))?;
+    *error.lock() = None;
     OUTPUT_RATE.store(RATE as u64, Ordering::Relaxed);
     OUTPUT_BLOCK_FRAMES.store(CHUNK as u64, Ordering::Relaxed);
     let mut samples = vec![0.0f32; CHUNK * CH];
@@ -519,16 +601,49 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
 }
 
 #[cfg(target_os = "android")]
-fn run_output(_mixer: &Arc<Mutex<Mixer>>, _stop: &AtomicBool) -> anyhow::Result<()> {
+fn run_output(
+    _mixer: &Arc<Mutex<Mixer>>,
+    _stop: &AtomicBool,
+    _error: &Mutex<Option<String>>,
+    _device: &RwLock<Option<String>>,
+) -> anyhow::Result<()> {
     anyhow::bail!("on Android the app plays audio itself via Engine::render")
 }
 
-/// Plays the mixer on the default output device until stopped or the
-/// device fails (then the caller rebuilds it).
+/// Names of the speakers/headphones that can be picked with
+/// [`Engine::set_output_device`]. Empty where the system routes it (Linux).
+pub fn list_outputs() -> Vec<String> {
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let host = cpal::default_host();
+        return host.output_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+/// The device to play on: the chosen one if it is plugged in, else the system default.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()> {
+fn pick_output(host: &cpal::Host, want: &Option<String>) -> Option<cpal::Device> {
+    want.as_deref()
+        .and_then(|n| host.output_devices().ok()?.find(|d| d.name().ok().as_deref() == Some(n)))
+        .or_else(|| host.default_output_device())
+}
+
+/// Plays the mixer on the chosen (or default) output device until stopped,
+/// the device fails (then the caller rebuilds it), or the wanted device
+/// changes (returns Ok so the caller reopens at once).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn run_output(
+    mixer: &Arc<Mutex<Mixer>>,
+    stop: &AtomicBool,
+    error: &Mutex<Option<String>>,
+    wanted: &RwLock<Option<String>>,
+) -> anyhow::Result<()> {
     let host = cpal::default_host();
-    let device = host.default_output_device().context("no speaker/output device")?;
+    let want = wanted.read().clone();
+    let device = pick_output(&host, &want).context("no speaker/output device")?;
+    let opened = device.name().ok();
     let supported = device.default_output_config()?;
     let rate = supported.sample_rate().0;
     let ch = supported.channels() as usize;
@@ -548,6 +663,7 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
         match build_output(&device, &config, format, mixer.clone(), rate, ch, failed.clone(), beat.clone()) {
             Ok(stream) => {
                 stream.play()?;
+                *error.lock() = None; // working again
                 let mut last_beat = 0;
                 let mut last_change = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
@@ -561,6 +677,13 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
                         last_change = Instant::now();
                     } else if last_change.elapsed() > Duration::from_millis(1500) {
                         anyhow::bail!("output stalled; reconnecting");
+                    }
+                    // Another speaker was picked, the chosen one came back, or
+                    // the system default moved: switch without an error.
+                    let now_want = wanted.read().clone();
+                    let target = pick_output(&host, &now_want).and_then(|d| d.name().ok());
+                    if target != opened {
+                        return Ok(());
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -670,15 +793,18 @@ impl Sender {
         dests: Arc<RwLock<Vec<SocketAddr>>>,
         keep_local: bool,
         mode: Arc<AtomicU8>,
+        own_stream: Arc<AtomicU32>,
     ) -> anyhow::Result<Sender> {
         let sock = udp_socket(0)?;
+        let stream_id = random_u32().max(1);
+        own_stream.store(stream_id, Ordering::Relaxed);
         sock.set_nonblocking(true)?;
         let packets = Arc::new(AtomicU64::new(0));
         let level = Arc::new(AtomicU64::new(0));
         let packetizer = Arc::new(Mutex::new(Packetizer {
             sock,
             dests,
-            stream_id: random_u32(),
+            stream_id,
             seq: 0,
             pending: Vec::with_capacity(4096),
             buf: vec![0u8; MAX_PACKET],
@@ -904,5 +1030,21 @@ mod delay_tests {
         delays.sort_by(|a, b| a.total_cmp(b));
         let median = delays[delays.len() / 2];
         assert!(median < 60.0, "median click delay {median:.1} ms: {delays:?}");
+    }
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::*;
+
+    #[test]
+    fn drops_repeats_keeps_reordered() {
+        let mut s = Seen::default();
+        assert!(!s.duplicate(10));
+        assert!(s.duplicate(10), "same packet via a second path");
+        assert!(!s.duplicate(12));
+        assert!(!s.duplicate(11), "late but new");
+        assert!(s.duplicate(11));
+        assert!(!s.duplicate(u32::MAX), "sender restarted far away");
     }
 }

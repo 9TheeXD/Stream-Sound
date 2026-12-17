@@ -122,7 +122,16 @@ fn run(
     let sink = Arc::new(parking_lot::Mutex::new(sink));
     while !stop.load(Ordering::Relaxed) {
         let s = sink.clone();
-        let deliver = move |d: &[f32], r: u32, c: usize| (s.lock())(d, r, c);
+        let err = error.clone();
+        let mut cleared = false;
+        let deliver = move |d: &[f32], r: u32, c: usize| {
+            // Audio is flowing again, so an old failure no longer applies.
+            if !cleared {
+                cleared = true;
+                *err.lock() = None;
+            }
+            (s.lock())(d, r, c)
+        };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_once(&source, &opts, Box::new(deliver), &stop)
         }));
@@ -150,6 +159,18 @@ fn run_once(source: &Source, opts: &CaptureOptions, sink: SampleSink, stop: &Ato
         _ => linux::run(source, opts, sink, stop),
         #[cfg(windows)]
         Source::App { key } => windows_app::run(key, opts, sink, stop),
+        #[cfg(windows)]
+        Source::System => {
+            // Newer Windows: skip our own playback. Older: capture the whole mix.
+            let sink = Arc::new(parking_lot::Mutex::new(sink));
+            let s = sink.clone();
+            let mut started = false;
+            match windows_app::run_system_without_us(&mut started, Box::new(move |d, r, c| (s.lock())(d, r, c)), stop) {
+                Err(e) if started => Err(e),
+                Err(_) => cpal_src::run(source, Box::new(move |d, r, c| (sink.lock())(d, r, c)), stop),
+                ok => ok,
+            }
+        }
         #[cfg(target_os = "android")]
         _ => {
             let _ = opts;

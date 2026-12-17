@@ -12,6 +12,6 @@ pub mod scope;
 
 pub use capture::{list_sources, Source, SourceInfo, SourceKind};
 pub use discovery::Peer;
-pub use engine::{Engine, EngineConfig, Renderer, SenderStats};
+pub use engine::{list_outputs, Engine, EngineConfig, Renderer, SenderStats};
 pub use jitter::{Mode, StreamStats};
 pub use scope::{Snapshot as ScopeSnapshot, Tap};
