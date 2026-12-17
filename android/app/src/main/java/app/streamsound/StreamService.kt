@@ -369,6 +369,8 @@ class StreamService : Service() {
                 cfg.addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 cfg.addMatchingUsage(AudioAttributes.USAGE_GAME)
                 cfg.addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                // Not what we play for other devices, or it is sent straight back (echo).
+                cfg.excludeUid(android.os.Process.myUid())
             }
             builder.setAudioPlaybackCaptureConfig(cfg.build())
         }

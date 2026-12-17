@@ -10,7 +10,7 @@ use parking_lot::{Mutex, RwLock};
 use ssnd_core::capture::CAPTURE_LATENCY_US;
 use ssnd_core::engine::OUTPUT_LATENCY_US;
 use ssnd_core::proto::DEFAULT_AUDIO_PORT;
-use ssnd_core::{Engine, EngineConfig, Mode, Source, Tap};
+use ssnd_core::{Engine, EngineConfig, Mode, SendQuality, Source, Tap};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
@@ -320,6 +320,25 @@ pub extern "system" fn Java_app_streamsound_Native_setSourceVolume(
     guard((), || {
         if let Some(x) = handle(h) {
             x.engine.read().set_source_volume(&from, v);
+        }
+    })
+}
+
+/// Network use of what this device sends: top sample rate (0 = as captured),
+/// mono, packet length in ms (0 = by the mode).
+#[no_mangle]
+pub extern "system" fn Java_app_streamsound_Native_setSendQuality(
+    _env: JNIEnv,
+    _this: JObject,
+    h: jlong,
+    rate: jint,
+    mono: jboolean,
+    packet_ms: jfloat,
+) {
+    guard((), || {
+        if let Some(x) = handle(h) {
+            let q = SendQuality { max_rate: rate.max(0) as u32, mono: mono == JNI_TRUE, packet_ms: packet_ms as f64 };
+            x.engine.read().set_send_quality(q);
         }
     })
 }

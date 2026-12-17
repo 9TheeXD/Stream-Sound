@@ -91,6 +91,7 @@ pub struct App {
     sources: Vec<SourceInfo>,
     ips: Vec<Ipv4Addr>,
     peers: Vec<Peer>,
+    outputs: Vec<String>,
     toast: Option<(String, Instant, bool)>,
     update: Arc<parking_lot::Mutex<UpdateStatus>>,
     last_update_check: Instant,
@@ -141,6 +142,8 @@ impl App {
             engine.set_source_volume(ip, *v);
         }
         engine.set_play_local(s.play_local);
+        engine.set_output_device(s.output.clone());
+        engine.set_send_quality(send_quality(&s));
         let mut app = App {
             ips: engine.local_ips(),
             name_input: engine.name(),
@@ -150,6 +153,7 @@ impl App {
             tab: Tab::Send,
             sources: list_sources(),
             peers: Vec::new(),
+            outputs: ssnd_core::list_outputs(),
             toast: None,
             update: Arc::new(parking_lot::Mutex::new(UpdateStatus::Idle)),
             last_update_check: Instant::now(),
@@ -335,8 +339,17 @@ impl App {
         if self.last_peer_poll.elapsed() > Duration::from_millis(500) {
             self.peers = self.engine.peers();
             self.last_peer_poll = Instant::now();
+            // Keep each device's name for when it drops off the network.
+            let mut changed = false;
+            for p in &self.peers {
+                changed |= self.s.remember_name(&p.addr().to_string(), &p.name);
+            }
+            if changed {
+                self.save();
+            }
         }
         if self.last_ip_poll.elapsed() > Duration::from_secs(5) {
+            self.outputs = ssnd_core::list_outputs();
             self.ips = self.engine.local_ips();
             self.last_ip_poll = Instant::now();
         }
@@ -546,6 +559,11 @@ impl eframe::App for App {
         self.show_toast(ctx);
         ctx.request_repaint_after(Duration::from_millis(200));
     }
+}
+
+/// The sender's network settings as the engine takes them.
+fn send_quality(s: &Settings) -> ssnd_core::SendQuality {
+    ssnd_core::SendQuality { max_rate: s.quality.max_rate, mono: s.quality.mono, packet_ms: s.quality.packet_ms as f64 }
 }
 
 fn resolve(s: &str) -> Option<SocketAddr> {

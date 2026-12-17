@@ -51,7 +51,9 @@ the bottom for ~3 s.
    the right while sending, the visualizer (send tap), then one full-width
    button: "เริ่มส่งเสียง" (red gradient) or "หยุดส่ง" (redDeep).
 2. "แหล่งเสียง": segmented chips. Desktop: ทั้งเครื่อง / เฉพาะแอป / อินพุต /
-   เสียงทดสอบ, with a dropdown for the app or input. Android: ทั้งเครื่อง /
+   เสียงทดสอบ. "เฉพาะแอป" lists the apps making sound as tick rows (any number,
+   each sent as its own stream; ticked apps that are quiet now stay listed so
+   they can be unticked); อินพุต has a dropdown. Android: ทั้งเครื่อง /
    เฉพาะแอป / ไมโครโฟน. iOS: ทั้งเครื่อง (screen broadcast) / ไมโครโฟน.
 3. "ส่งไปที่": device rows (avatar with the name's first letter, name, IP,
    check circle on the right). A device that isn't receiving shows
@@ -85,6 +87,16 @@ the bottom for ~3 s.
 
 1. "โหมดเสียง": three stacked option cards (เกม / สมดุล / ฟังเพลง) with
    their one-line hint; the selected card has a red border and dot.
+1b. Between "โหมดเสียง" and "เครื่องนี้". Windows only: "ลำโพงที่เล่นเสียง"
+   dropdown ("ตามระบบ (อัตโนมัติ)" follows the OS default output, also when
+   headphones are plugged or removed; or a named device). Every platform:
+   "คุณภาพเสียงที่ส่ง" (segmented rows on phones too, saved and applied to the
+   engine; on iOS also passed to the broadcast extension): max sample rate (เต็ม / 32 / 24 / 16 kHz), ช่องเสียง (สเตอริโอ / โมโน), packet
+   length (ตามโหมด / 5 / 10 / 20 ms) and the resulting kbps per device.
+   Lower = less network, fewer Wi-Fi stutters. Applies while sending. A packet
+   length above what one network frame or the mode allows (Game: 10 ms) is
+   capped and the real value is shown. A sender also stops sending after 200 ms
+   of digital silence and resumes with the sound.
 2. "เครื่องนี้": editable device name, this device's IPs (tap to copy).
 3. "เพิ่มเครื่องด้วย IP": field + add button, list with remove.
 4. "ทั่วไป": visualizer style แท่งความถี่ (bars) / คลื่นเสียง (waveform) as a
@@ -101,8 +113,23 @@ the bottom for ~3 s.
 
 Everything the user picks (targets, source, volume, mode, style, typed IPs,
 name) is saved and restored on the next launch. Targets are remembered by
-"ip:port"; a remembered target that isn't around shows "ไม่พบในเครือข่ายตอนนี้"
-so it can still be unticked. An avatar for an address shows "IP".
+"ip:port" together with the last name seen; a remembered target that isn't
+around keeps its name and shows "ไม่พบในเครือข่ายตอนนี้" (after the IP) so it can
+still be unticked. An avatar for an address shows "IP".
+
+## No echo between devices
+
+Each sender's stream has its own id. A device drops any packet carrying one of
+its own stream ids (its sound coming back round a loop) and any packet whose
+(stream id, sequence) it already got by another path, before playing or
+forwarding it. So A>B>C>A, or A>C plus A>B>C, play and forward each packet once.
+On Windows "ทั้งเครื่อง" capture excludes this app's own playback, so what a
+device receives is not captured and sent on again (older Windows: not done).
+
+## iOS updates
+
+"อัปเดตเลย" / "ดาวน์โหลดจาก GitHub" opens the release page on GitHub, where the
+user taps StreamSound.ipa and shares it to SideStore. It no longer opens SideStore.
 
 ## Visualizer
 

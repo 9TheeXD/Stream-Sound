@@ -118,10 +118,10 @@ struct UpdateBanner: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("มีเวอร์ชันใหม่ \(release.version)\(release.beta ? " (เบต้า)" : "")").font(.system(size: 15, weight: .bold)).foregroundColor(.white)
-                Text(release.beta ? "ดาวน์โหลดแล้วติดตั้งผ่าน SideStore" : "ติดตั้งผ่าน SideStore").font(.system(size: 12)).foregroundColor(.white.opacity(0.8))
+                Text("ดาวน์โหลดจาก GitHub แล้วติดตั้งผ่าน SideStore").font(.system(size: 12)).foregroundColor(.white.opacity(0.8))
             }
             Spacer()
-            Button("อัปเดตเลย") { model.installUpdate(addSource: false) }
+            Button("อัปเดตเลย") { model.installUpdate() }
                 .font(.system(size: 14, weight: .bold))
                 .foregroundColor(Theme.red)
                 .padding(.horizontal, 14)

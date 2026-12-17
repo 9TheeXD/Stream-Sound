@@ -37,6 +37,8 @@ object Native {
     /** Volume for one sending device (its IP, "from" in the stream list), 0..2. */
     external fun setSourceVolume(handle: Long, from: String, volume: Float)
     external fun setMode(handle: Long, mode: String)
+    /** Top sample rate in Hz (0 = as captured), mono, packet length in ms (0 = by the mode). */
+    external fun setSendQuality(handle: Long, rate: Int, mono: Boolean, packetMs: Float)
 
     /**
      * Visualizer data, one 0..1 value per element of [out]. [tap] 0 = sending,

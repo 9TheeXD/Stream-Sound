@@ -15,7 +15,8 @@ use cpal::{BufferSize, SampleFormat, StreamConfig};
 use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +25,8 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 /// No captured audio for this long means the source went quiet (nothing
 /// playing); the next packet tells receivers not to count the gap as a glitch.
 const SENDER_PAUSE: Duration = Duration::from_millis(80);
+/// Digital silence for this long and the sender stops sending until sound returns.
+const SILENCE_GATE: Duration = Duration::from_millis(200);
 /// Largest UDP payload that fits a standard 1500-byte Ethernet/Wi-Fi frame.
 const MAX_DATAGRAM: usize = 1472;
 
@@ -64,6 +67,24 @@ impl Default for EngineConfig {
     }
 }
 
+/// How much network the sender may use. All zero/false = full quality.
+#[derive(Default)]
+struct SendTuning {
+    /// Highest sample rate to send; 0 = as captured.
+    rate: AtomicU32,
+    mono: AtomicBool,
+    /// Audio per packet in 0.1 ms; 0 = from the mode.
+    packet_x10: AtomicU32,
+}
+
+/// Plain-value form of the sender's network settings.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct SendQuality {
+    pub max_rate: u32,
+    pub mono: bool,
+    pub packet_ms: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SenderStats {
     pub active: bool,
@@ -100,10 +121,16 @@ pub struct Engine {
     play_local: Arc<AtomicBool>,
     forwarded: Arc<AtomicU64>,
     receiver: Option<Receiver>,
-    sender: Option<Sender>,
+    senders: Vec<Sender>,
     send_dests: Arc<RwLock<Vec<SocketAddr>>>,
     external_output: bool,
     mode: Arc<AtomicU8>,
+    /// Speaker to play on; `None` follows the system's default output.
+    output_device: Arc<RwLock<Option<String>>>,
+    /// Stream ids this device is sending now, so audio that comes back to us
+    /// from a loop is recognised and dropped.
+    own_streams: Arc<RwLock<Vec<u32>>>,
+    tuning: Arc<SendTuning>,
 }
 
 fn random_u32() -> u32 {
@@ -143,11 +170,32 @@ impl Engine {
             play_local: Arc::new(AtomicBool::new(true)),
             forwarded: Arc::default(),
             receiver: None,
-            sender: None,
+            senders: Vec::new(),
             send_dests: Arc::default(),
             external_output: cfg.external_output,
             mode: Arc::new(AtomicU8::new(mode_to_u8(cfg.mode))),
+            output_device: Arc::default(),
+            own_streams: Arc::default(),
+            tuning: Arc::default(),
         }
+    }
+
+    /// Pick the speaker by name (see [`list_outputs`]); `None` follows the
+    /// system default, also when that changes. Applies within a second.
+    pub fn set_output_device(&self, name: Option<String>) {
+        *self.output_device.write() = name.filter(|n| !n.is_empty());
+    }
+
+    pub fn output_device(&self) -> Option<String> {
+        self.output_device.read().clone()
+    }
+
+    /// Trade sound quality for network use while sending (applies at once).
+    /// `max_rate` 0 = as captured; `packet_ms` 0 = chosen by the mode.
+    pub fn set_send_quality(&self, q: SendQuality) {
+        self.tuning.rate.store(q.max_rate, Ordering::Relaxed);
+        self.tuning.mono.store(q.mono, Ordering::Relaxed);
+        self.tuning.packet_x10.store((q.packet_ms.clamp(0.0, 40.0) * 10.0) as u32, Ordering::Relaxed);
     }
 
     /// This device's LAN addresses, the one other devices should use first.
@@ -187,6 +235,8 @@ impl Engine {
             self.play_local.clone(),
             self.forwarded.clone(),
             !self.external_output,
+            self.output_device.clone(),
+            self.own_streams.clone(),
         )?);
         self.receiving_flag.store(true, Ordering::Relaxed);
         Ok(())
@@ -268,7 +318,7 @@ impl Engine {
     /// `None` while that side is off.
     pub fn scope(&self, tap: Tap) -> Option<ScopeSnapshot> {
         match tap {
-            Tap::Send => self.sender.as_ref().map(|s| s.packetizer.lock().scope.snapshot()),
+            Tap::Send => self.senders.first().map(|s| s.packetizer.lock().scope.snapshot()),
             Tap::Receive => self.receiver.as_ref().map(|_| self.mixer.lock().scope.snapshot()),
         }
     }
@@ -296,7 +346,7 @@ impl Engine {
 
     /// Feed captured audio when sending from `Source::External`.
     pub fn push_capture(&self, data: &[f32], rate: u32, ch: usize) {
-        if let Some(s) = &self.sender {
+        if let Some(s) = self.senders.first() {
             s.packetizer.lock().push(data, rate, ch);
         }
     }
@@ -304,15 +354,29 @@ impl Engine {
     // ---- sending ---------------------------------------------------------
 
     pub fn start_sending(&mut self, source: Source, dests: Vec<SocketAddr>, keep_local: bool) -> anyhow::Result<()> {
+        self.start_sending_many(vec![source], dests, keep_local)
+    }
+
+    /// Send several sources at once (e.g. a few apps); each is its own
+    /// stream, so receivers mix them and show them one by one.
+    pub fn start_sending_many(&mut self, sources: Vec<Source>, dests: Vec<SocketAddr>, keep_local: bool) -> anyhow::Result<()> {
         self.stop_sending();
         *self.send_dests.write() = dests;
         let me = self.name();
-        let name = match &source {
-            Source::App { key } => format!("{me} · {key}"),
-            Source::Input { name } => format!("{me} · {name}"),
-            _ => me,
-        };
-        self.sender = Some(Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone())?);
+        for source in sources {
+            let name = match &source {
+                Source::App { key } => format!("{me} · {}", key.split('|').next().unwrap_or(key)),
+                Source::Input { name } => format!("{me} · {name}"),
+                _ => me.clone(),
+            };
+            match Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone(), self.own_streams.clone(), self.tuning.clone()) {
+                Ok(s) => self.senders.push(s),
+                Err(e) => {
+                    self.stop_sending();
+                    return Err(e);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -325,24 +389,59 @@ impl Engine {
     }
 
     pub fn stop_sending(&mut self) {
-        self.sender = None;
+        self.senders.clear();
+        self.own_streams.write().clear();
     }
 
     pub fn sender_stats(&self) -> SenderStats {
-        match &self.sender {
-            None => SenderStats::default(),
-            Some(s) => SenderStats {
-                active: true,
-                packets: s.packets.load(Ordering::Relaxed),
-                level: f32::from_bits(s.level.load(Ordering::Relaxed) as u32),
-                error: s.capture.last_error(),
-                capture_ms: capture::CAPTURE_LATENCY_US.load(Ordering::Relaxed) as f64 / 1000.0,
-            },
+        let mut st = SenderStats::default();
+        for s in &self.senders {
+            st.active = true;
+            st.packets += s.packets.load(Ordering::Relaxed);
+            st.level = st.level.max(f32::from_bits(s.level.load(Ordering::Relaxed) as u32));
+            st.error = st.error.or_else(|| s.capture.last_error());
         }
+        if st.active {
+            st.capture_ms = capture::CAPTURE_LATENCY_US.load(Ordering::Relaxed) as f64 / 1000.0;
+        }
+        st
     }
 }
 
 // ---- receiver ----------------------------------------------------------------
+
+/// Which of the last 128 sequence numbers of one stream have arrived.
+#[derive(Default)]
+struct Seen {
+    newest: u32,
+    bits: u128, // bit i = newest - i
+    any: bool,
+}
+
+impl Seen {
+    /// True if `seq` was seen before (or is too old to tell); records it otherwise.
+    fn duplicate(&mut self, seq: u32) -> bool {
+        if !self.any {
+            *self = Seen { newest: seq, bits: 1, any: true };
+            return false;
+        }
+        let ahead = seq.wrapping_sub(self.newest);
+        if ahead != 0 && ahead < (1 << 31) {
+            // A newer packet; a huge jump means the sender restarted.
+            self.bits = if ahead >= 128 { 1 } else { (self.bits << ahead) | 1 };
+            self.newest = seq;
+            return false;
+        }
+        let back = self.newest.wrapping_sub(seq);
+        if back >= 128 {
+            return false; // far behind: a restart, let the jitter buffer decide
+        }
+        let bit = 1u128 << back;
+        let dup = self.bits & bit != 0;
+        self.bits |= bit;
+        dup
+    }
+}
 
 struct Receiver {
     stop: Arc<AtomicBool>,
@@ -376,6 +475,8 @@ impl Receiver {
         play_local: Arc<AtomicBool>,
         forwarded: Arc<AtomicU64>,
         own_output: bool,
+        output_device: Arc<RwLock<Option<String>>>,
+        own_streams: Arc<RwLock<Vec<u32>>>,
     ) -> anyhow::Result<Receiver> {
         let sock = udp_socket(port)?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -391,7 +492,7 @@ impl Receiver {
                 // Restart the loop if anything inside ever panics.
                 while !stop.load(Ordering::Relaxed) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        net_loop(&sock, &mixer, &forward, &play_local, &forwarded, &stop)
+                        net_loop(&sock, &mixer, &forward, &play_local, &forwarded, &own_streams, &stop)
                     }));
                 }
             })?);
@@ -402,12 +503,16 @@ impl Receiver {
             threads.push(thread::Builder::new().name("ssnd-output".into()).spawn(move || {
                 crate::rt::boost_current_thread(crate::rt::Priority::Audio);
                 while !stop.load(Ordering::Relaxed) {
-                    match run_output(&mixer, &stop) {
-                        Ok(()) => *error.lock() = None,
-                        Err(e) => *error.lock() = Some(format!("{e:#}")),
-                    }
+                    // Ok = the speaker changed on purpose: reopen at once, no error.
+                    let wait = match run_output(&mixer, &stop, &error, &output_device) {
+                        Ok(()) => 50,
+                        Err(e) => {
+                            *error.lock() = Some(format!("{e:#}"));
+                            500
+                        }
+                    };
                     if !stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(500));
+                        thread::sleep(Duration::from_millis(wait));
                     }
                 }
             })?);
@@ -422,8 +527,10 @@ fn net_loop(
     forward: &RwLock<Vec<SocketAddr>>,
     play_local: &AtomicBool,
     forwarded: &AtomicU64,
+    own_streams: &RwLock<Vec<u32>>,
     stop: &AtomicBool,
 ) {
+    let mut seen: HashMap<u32, (Seen, Instant)> = HashMap::new();
     let mut buf = [0u8; MAX_PACKET];
     let mut samples: Vec<f32> = Vec::with_capacity(4096);
     let mut last_gc = Instant::now();
@@ -432,6 +539,7 @@ fn net_loop(
             last_gc = Instant::now();
             let stale = mixer.lock().take_stale(STREAM_TIMEOUT);
             drop(stale); // freed here, not in the audio callback
+            seen.retain(|_, (_, t)| t.elapsed() < STREAM_TIMEOUT);
         }
         let (n, from) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
@@ -439,6 +547,20 @@ fn net_loop(
         };
         let pkt = &mut buf[..n];
         let Some(h) = Header::parse(pkt) else { continue };
+
+        // Our own sound coming back round a loop, or a packet that already
+        // reached us by another path (A>B>C and A>C): neither is played or
+        // passed on again. This is what stops echoes between devices.
+        if own_streams.read().contains(&h.stream_id) {
+            continue;
+        }
+        if h.kind == KIND_AUDIO {
+            let e = seen.entry(h.stream_id).or_insert((Seen::default(), Instant::now()));
+            e.1 = Instant::now();
+            if e.0.duplicate(h.seq) {
+                continue;
+            }
+        }
 
         // Daisy-chain: pass the packet on untouched (minus one hop) before
         // doing anything else, so each hop adds almost no delay.
@@ -490,7 +612,12 @@ fn net_loop(
 
 /// Plays the mixer until stopped or the device fails (then the caller rebuilds it).
 #[cfg(target_os = "linux")]
-fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()> {
+fn run_output(
+    mixer: &Arc<Mutex<Mixer>>,
+    stop: &AtomicBool,
+    error: &Mutex<Option<String>>,
+    _device: &RwLock<Option<String>>,
+) -> anyhow::Result<()> {
     // On Linux talk to PulseAudio/PipeWire directly: it paces us precisely and
     // avoids the ALSA compatibility layer, which can glitch at small buffers.
     use crate::pulse::{BufferAttr, Direction, Stream};
@@ -501,6 +628,7 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
     let attr = BufferAttr { tlength: bytes_per_ms * 15, minreq: bytes_per_ms * 5, ..BufferAttr::default_all() };
     let s = Stream::open(Direction::Playback, None, "playback", RATE, CH as u8, &attr)
         .map_err(|e| anyhow::anyhow!("cannot open speakers: {e}"))?;
+    *error.lock() = None;
     OUTPUT_RATE.store(RATE as u64, Ordering::Relaxed);
     OUTPUT_BLOCK_FRAMES.store(CHUNK as u64, Ordering::Relaxed);
     let mut samples = vec![0.0f32; CHUNK * CH];
@@ -519,16 +647,49 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
 }
 
 #[cfg(target_os = "android")]
-fn run_output(_mixer: &Arc<Mutex<Mixer>>, _stop: &AtomicBool) -> anyhow::Result<()> {
+fn run_output(
+    _mixer: &Arc<Mutex<Mixer>>,
+    _stop: &AtomicBool,
+    _error: &Mutex<Option<String>>,
+    _device: &RwLock<Option<String>>,
+) -> anyhow::Result<()> {
     anyhow::bail!("on Android the app plays audio itself via Engine::render")
 }
 
-/// Plays the mixer on the default output device until stopped or the
-/// device fails (then the caller rebuilds it).
+/// Names of the speakers/headphones that can be picked with
+/// [`Engine::set_output_device`]. Empty where the system routes it (Linux).
+pub fn list_outputs() -> Vec<String> {
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let host = cpal::default_host();
+        return host.output_devices().map(|it| it.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+/// The device to play on: the chosen one if it is plugged in, else the system default.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()> {
+fn pick_output(host: &cpal::Host, want: &Option<String>) -> Option<cpal::Device> {
+    want.as_deref()
+        .and_then(|n| host.output_devices().ok()?.find(|d| d.name().ok().as_deref() == Some(n)))
+        .or_else(|| host.default_output_device())
+}
+
+/// Plays the mixer on the chosen (or default) output device until stopped,
+/// the device fails (then the caller rebuilds it), or the wanted device
+/// changes (returns Ok so the caller reopens at once).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn run_output(
+    mixer: &Arc<Mutex<Mixer>>,
+    stop: &AtomicBool,
+    error: &Mutex<Option<String>>,
+    wanted: &RwLock<Option<String>>,
+) -> anyhow::Result<()> {
     let host = cpal::default_host();
-    let device = host.default_output_device().context("no speaker/output device")?;
+    let want = wanted.read().clone();
+    let device = pick_output(&host, &want).context("no speaker/output device")?;
+    let opened = device.name().ok();
     let supported = device.default_output_config()?;
     let rate = supported.sample_rate().0;
     let ch = supported.channels() as usize;
@@ -548,8 +709,10 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
         match build_output(&device, &config, format, mixer.clone(), rate, ch, failed.clone(), beat.clone()) {
             Ok(stream) => {
                 stream.play()?;
+                *error.lock() = None; // working again
                 let mut last_beat = 0;
                 let mut last_change = Instant::now();
+                let mut last_check = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     if failed.load(Ordering::Relaxed) {
                         anyhow::bail!("output device changed or was unplugged; reconnecting");
@@ -561,6 +724,17 @@ fn run_output(mixer: &Arc<Mutex<Mixer>>, stop: &AtomicBool) -> anyhow::Result<()
                         last_change = Instant::now();
                     } else if last_change.elapsed() > Duration::from_millis(1500) {
                         anyhow::bail!("output stalled; reconnecting");
+                    }
+                    // Another speaker was picked, the chosen one came back, or
+                    // the system default moved: switch without an error.
+                    // Listing devices is slow on Windows, so look once a second.
+                    if last_check.elapsed() >= Duration::from_secs(1) {
+                        last_check = Instant::now();
+                        let now_want = wanted.read().clone();
+                        let target = pick_output(&host, &now_want).and_then(|d| d.name().ok());
+                        if target != opened {
+                            return Ok(());
+                        }
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -670,15 +844,19 @@ impl Sender {
         dests: Arc<RwLock<Vec<SocketAddr>>>,
         keep_local: bool,
         mode: Arc<AtomicU8>,
+        own_streams: Arc<RwLock<Vec<u32>>>,
+        tuning: Arc<SendTuning>,
     ) -> anyhow::Result<Sender> {
         let sock = udp_socket(0)?;
+        let stream_id = random_u32().max(1);
+        own_streams.write().push(stream_id);
         sock.set_nonblocking(true)?;
         let packets = Arc::new(AtomicU64::new(0));
         let level = Arc::new(AtomicU64::new(0));
         let packetizer = Arc::new(Mutex::new(Packetizer {
             sock,
             dests,
-            stream_id: random_u32(),
+            stream_id,
             seq: 0,
             pending: Vec::with_capacity(4096),
             buf: vec![0u8; MAX_PACKET],
@@ -690,6 +868,10 @@ impl Sender {
             mode,
             last_push: None,
             resume: true,
+            tuning,
+            down: None,
+            out_fmt: (0, 0),
+            silent_since: None,
         }));
         let p = packetizer.clone();
         let capture = capture::start(source, CaptureOptions { keep_local }, Box::new(move |d, r, c| p.lock().push(d, r, c)));
@@ -715,6 +897,47 @@ struct Packetizer {
     last_push: Option<Instant>,
     /// Mark the next packet as the first after a pause.
     resume: bool,
+    tuning: Arc<SendTuning>,
+    /// Lowers the sample rate when the quality setting asks for it.
+    down: Option<(u32, u32, Down)>,
+    /// Rate and channels of the packets being built.
+    out_fmt: (u32, usize),
+    /// Since when the source has delivered nothing but zeros.
+    silent_since: Option<Instant>,
+}
+
+/// Lowers the sample rate by averaging the input over each output sample.
+struct Down {
+    step: f64,
+    filled: f64,
+    acc: [f32; 2],
+}
+
+impl Down {
+    fn feed(&mut self, frame: [f32; 2], out: &mut Vec<f32>, ch: usize) {
+        let mut w = 1.0;
+        loop {
+            let room = self.step - self.filled;
+            if w < room {
+                self.acc[0] += frame[0] * w as f32;
+                self.acc[1] += frame[1] * w as f32;
+                self.filled += w;
+                return;
+            }
+            let r = room as f32;
+            let inv = 1.0 / self.step as f32;
+            out.push((self.acc[0] + frame[0] * r) * inv);
+            if ch == 2 {
+                out.push((self.acc[1] + frame[1] * r) * inv);
+            }
+            self.acc = [0.0; 2];
+            self.filled = 0.0;
+            w -= room;
+            if w < 1e-9 {
+                return;
+            }
+        }
+    }
 }
 
 impl Packetizer {
@@ -730,19 +953,58 @@ impl Packetizer {
         }
         self.last_push = Some(now);
         self.scope.push(data, rate, ch);
-        let out_ch = ch.min(2);
+        // Nothing playing: stop sending zeros after a moment (the first packet
+        // after is marked as a resume, so the gap is not counted as a glitch).
+        if data.iter().all(|v| *v == 0.0) {
+            let since = *self.silent_since.get_or_insert(now);
+            if now.duration_since(since) > SILENCE_GATE {
+                self.pending.clear();
+                self.resume = true;
+                return;
+            }
+        } else {
+            self.silent_since = None;
+        }
+        let mono = self.tuning.mono.load(Ordering::Relaxed);
+        let out_ch = if mono { 1 } else { ch.min(2) };
+        let cap = self.tuning.rate.load(Ordering::Relaxed);
+        let out_rate = if cap >= 8_000 && cap < rate { cap } else { rate };
+        if self.out_fmt != (out_rate, out_ch) {
+            self.out_fmt = (out_rate, out_ch);
+            self.pending.clear(); // old samples have another rate or channel count
+        }
+        if out_rate == rate {
+            self.down = None;
+        } else if self.down.as_ref().map(|d| (d.0, d.1)) != Some((rate, out_rate)) {
+            self.pending.clear();
+            self.down = Some((rate, out_rate, Down { step: rate as f64 / out_rate as f64, filled: 0.0, acc: [0.0; 2] }));
+        }
         // Keep first two channels (front L/R) for surround sources.
         for frame in data.chunks_exact(ch) {
-            self.pending.extend_from_slice(&frame[..out_ch]);
             self.peak = self.peak.max(frame[0].abs());
+            let f = match (mono, ch) {
+                (true, 1) => [frame[0], frame[0]],
+                (true, _) => {
+                    let m = (frame[0] + frame[1]) * 0.5;
+                    [m, m]
+                }
+                (false, 1) => [frame[0], frame[0]],
+                (false, _) => [frame[0], frame[1]],
+            };
+            match &mut self.down {
+                Some((_, _, d)) => d.feed(f, &mut self.pending, out_ch),
+                None => self.pending.extend_from_slice(&f[..out_ch]),
+            }
         }
-        // Packet length from the mode, but never bigger than one network frame.
-        let ms = mode_from_u8(self.mode.load(Ordering::Relaxed)).packet_ms();
+        // Packet length from the setting or the mode, but never bigger than one network frame.
+        let set = self.tuning.packet_x10.load(Ordering::Relaxed);
+        let mode = mode_from_u8(self.mode.load(Ordering::Relaxed));
+        let ms = if set > 0 { (set as f64 / 10.0).min(mode.max_packet_ms()) } else { mode.packet_ms() };
         let max_frames = (MAX_DATAGRAM - HEADER_LEN) / (out_ch * 2);
-        let frames = ((rate as f64 * ms / 1000.0).round() as usize).clamp(1, max_frames);
+        let frames = ((out_rate as f64 * ms / 1000.0).round() as usize).clamp(1, max_frames);
         let per = frames * out_ch;
         while self.pending.len() >= per {
-            self.send(&self.pending[..per].to_vec(), frames, out_ch, rate);
+            self.send(&self.pending[..per].to_vec(), frames, out_ch, out_rate);
             self.pending.drain(..per);
         }
     }
@@ -904,5 +1166,89 @@ mod delay_tests {
         delays.sort_by(|a, b| a.total_cmp(b));
         let median = delays[delays.len() / 2];
         assert!(median < 60.0, "median click delay {median:.1} ms: {delays:?}");
+    }
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::*;
+
+    #[test]
+    fn drops_repeats_keeps_reordered() {
+        let mut s = Seen::default();
+        assert!(!s.duplicate(10));
+        assert!(s.duplicate(10), "same packet via a second path");
+        assert!(!s.duplicate(12));
+        assert!(!s.duplicate(11), "late but new");
+        assert!(s.duplicate(11));
+        assert!(!s.duplicate(u32::MAX), "sender restarted far away");
+    }
+}
+
+#[cfg(test)]
+mod down_tests {
+    use super::*;
+
+    #[test]
+    fn halves_rate_by_averaging() {
+        let mut d = Down { step: 2.0, filled: 0.0, acc: [0.0; 2] };
+        let mut out = Vec::new();
+        for x in [1.0f32, 3.0, 5.0, 7.0] {
+            d.feed([x, x], &mut out, 1);
+        }
+        assert_eq!(out, vec![2.0, 6.0]);
+        let mut d = Down { step: 1.5, filled: 0.0, acc: [0.0; 2] };
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            d.feed([1.0, 1.0], &mut out, 1);
+        }
+        assert_eq!(out.len(), 2, "3 frames at ratio 1.5 give 2");
+        assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-5));
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    /// Low-rate, mono, long packets must still play cleanly in every mode.
+    #[test]
+    fn small_stream_plays_in_every_mode() {
+        for (i, mode) in [Mode::Game, Mode::Balanced, Mode::Music].into_iter().enumerate() {
+            let cfg = |port, mode| EngineConfig { name: "t".into(), audio_port: port, mode, discovery: false, external_output: true };
+            let port = 47910 + i as u16 * 2;
+            let mut rx = Engine::new(cfg(port, mode));
+            rx.start_receiving().unwrap();
+            let mut tx = Engine::new(cfg(port + 1, mode));
+            tx.set_send_quality(SendQuality { max_rate: 24_000, mono: true, packet_ms: 20.0 });
+            tx.start_sending(Source::External, vec![format!("127.0.0.1:{port}").parse().unwrap()], false).unwrap();
+            let chunk: Vec<f32> = (0..240).flat_map(|n| { let v = (n as f32 * 0.1).sin() * 0.5; [v, v] }).collect();
+            let mut out = vec![0.0f32; 240 * 2];
+            let mut heard = false;
+            for _ in 0..400 {
+                tx.push_capture(&chunk, 48_000, 2);
+                thread::sleep(Duration::from_millis(5));
+                rx.render(&mut out, 48_000, 2);
+                heard |= out.iter().any(|v| v.abs() > 0.2);
+            }
+            let st = rx.streams();
+            assert_eq!(st.len(), 1, "{mode:?}: one stream");
+            assert!(heard, "{mode:?}: audio came out");
+            assert_eq!(st[0].lost, 0, "{mode:?}: nothing lost");
+            assert!(st[0].underruns <= 2, "{mode:?}: {} underruns", st[0].underruns);
+        }
+    }
+
+    #[test]
+    fn silence_stops_sending() {
+        let mut tx = Engine::new(EngineConfig { name: "t".into(), audio_port: 47920, mode: Mode::Balanced, discovery: false, external_output: true });
+        tx.start_sending(Source::External, vec!["127.0.0.1:47921".parse().unwrap()], false).unwrap();
+        let zeros = vec![0.0f32; 480];
+        for _ in 0..100 {
+            tx.push_capture(&zeros, 48_000, 2);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // 500 ms of zeros: only the first 200 ms (about 40 packets) may go out.
+        assert!(tx.sender_stats().packets < 60, "{} packets", tx.sender_stats().packets);
     }
 }

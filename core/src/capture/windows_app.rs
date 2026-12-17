@@ -58,22 +58,45 @@ pub fn list_apps() -> Vec<SourceInfo> {
     out
 }
 
-pub fn run(key: &str, _opts: &CaptureOptions, mut sink: SampleSink, stop: &AtomicBool) -> anyhow::Result<()> {
+pub fn run(key: &str, _opts: &CaptureOptions, sink: SampleSink, stop: &AtomicBool) -> anyhow::Result<()> {
     let pid: u32 = key
         .rsplit('|')
         .next()
         .and_then(|p| p.parse().ok())
         .ok_or_else(|| anyhow!("bad app key {key}"))?;
+    // The app may have been restarted since it was picked: find it by name.
+    let exe = key.split('|').next().unwrap_or("").to_lowercase();
+    let pid = list_apps()
+        .iter()
+        .find_map(|i| match &i.source {
+            Source::App { key: k } if k.split('|').next().is_some_and(|e| e.to_lowercase() == exe) => {
+                k.rsplit('|').next().and_then(|p| p.parse().ok())
+            }
+            _ => None,
+        })
+        .unwrap_or(pid);
+    run_pid(pid, true, &mut false, sink, stop)
+}
+
+/// Everything except this app, so what we play for other devices is not
+/// captured and sent straight back (echo loop). `started` says the capture
+/// opened, so the caller knows an error is not "unsupported Windows".
+pub fn run_system_without_us(started: &mut bool, sink: SampleSink, stop: &AtomicBool) -> anyhow::Result<()> {
+    run_pid(std::process::id(), false, started, sink, stop)
+}
+
+fn run_pid(pid: u32, include_tree: bool, started: &mut bool, mut sink: SampleSink, stop: &AtomicBool) -> anyhow::Result<()> {
     let _ = wasapi::initialize_mta();
     let fmt = WaveFormat::new(32, 32, &SampleType::Float, RATE as usize, CH, None);
     let block = fmt.get_blockalign() as usize;
-    let mut client = AudioClient::new_application_loopback_client(pid, true)
+    let mut client = AudioClient::new_application_loopback_client(pid, include_tree)
         .map_err(|e| anyhow!("cannot capture this app (needs Windows 10 2004 or newer): {e}"))?;
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
     client.initialize_client(&fmt, &Direction::Capture, &mode).map_err(|e| anyhow!("{e}"))?;
     let event = client.set_get_eventhandle().map_err(|e| anyhow!("{e}"))?;
     let capture = client.get_audiocaptureclient().map_err(|e| anyhow!("{e}"))?;
     client.start_stream().map_err(|e| anyhow!("{e}"))?;
+    *started = true;
     // One engine period (usually 10 ms) plus our 5 ms blocks.
     let period_us = client.get_device_period().map(|(def, _)| def as u64 / 10).unwrap_or(10_000);
     super::CAPTURE_LATENCY_US.store(period_us + 5_000, std::sync::atomic::Ordering::Relaxed);

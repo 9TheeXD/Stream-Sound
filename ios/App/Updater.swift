@@ -3,8 +3,7 @@ import UIKit
 
 /// Updates come from GitHub Releases like on every other platform. iOS
 /// can't install an app by itself, so the app only tells you a newer build
-/// is out and hands over to SideStore (or AltStore), which re-signs and
-/// installs it from the Stream Sound source CI publishes with each release.
+/// is out and sends you to the GitHub release page to download the .ipa for SideStore.
 enum Updater {
     /// Where CI publishes releases (the public repo itself). More than one
     /// repo can be listed; the newest build found wins.
@@ -130,34 +129,11 @@ enum Updater {
 
     private static let noRedirect = URLSession(configuration: .ephemeral, delegate: StopRedirects(), delegateQueue: nil)
 
-    /// Open SideStore (or AltStore) so it can install the update (betas:
-    /// the release page, since the SideStore source follows official releases); with
-    /// `addSource`, first ask it to add the Stream Sound source. Falls back
-    /// to the release page in Safari. Calls back with what happened.
+    /// Open the GitHub release page in Safari, where StreamSound.ipa is
+    /// downloaded and then shared to SideStore to install.
     @MainActor
-    static func openInstaller(addSource: Bool, beta: Release? = nil, done: @escaping (String) -> Void) {
-        if let b = beta {
-            UIApplication.shared.open(b.page)
-            done("กด StreamSound.ipa เพื่อดาวน์โหลด แล้วแชร์ไปที่ SideStore เพื่อติดตั้ง")
-            return
-        }
-        let enc = sourceURL.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? sourceURL
-        let tries: [(String, String)] = addSource
-            ? [("sidestore://source?url=\(enc)", "เปิด SideStore แล้ว กดเพิ่มแหล่ง Stream Sound"),
-               ("altstore://source?url=\(enc)", "เปิด AltStore แล้ว กดเพิ่มแหล่ง Stream Sound")]
-            : [("sidestore://", "เปิด SideStore แล้ว ไปที่แท็บ Updates เพื่ออัปเดต"),
-               ("altstore://", "เปิด AltStore แล้ว ไปที่แท็บ Updates เพื่ออัปเดต")]
-        func attempt(_ i: Int) {
-            guard i < tries.count, let url = URL(string: tries[i].0) else {
-                UIPasteboard.general.string = sourceURL
-                UIApplication.shared.open(releasesPage)
-                done("ไม่พบ SideStore จึงเปิดหน้าดาวน์โหลดแทน (คัดลอกลิงก์แหล่งอัปเดตไว้ให้แล้ว)")
-                return
-            }
-            UIApplication.shared.open(url, options: [:]) { ok in
-                if ok { done(tries[i].1) } else { attempt(i + 1) }
-            }
-        }
-        attempt(0)
+    static func openInstaller(release: Release?, done: @escaping (String) -> Void) {
+        UIApplication.shared.open(release?.page ?? releasesPage)
+        done("กดไฟล์ StreamSound.ipa เพื่อดาวน์โหลด แล้วแชร์ไปที่ SideStore เพื่อติดตั้ง")
     }
 }

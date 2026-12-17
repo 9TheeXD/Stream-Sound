@@ -25,6 +25,8 @@ pub struct Settings {
     pub send_to: Vec<String>,
     pub forward_to: Vec<String>,
     pub source: Source,
+    /// Every app ticked when the source is "apps"; `source` holds the first.
+    pub apps: Vec<String>,
     pub keep_local: bool,
     pub play_local: bool,
     pub auto_receive: bool,
@@ -33,6 +35,49 @@ pub struct Settings {
     pub beta: bool,
     /// Volume for each sending device by its IP, 0..2; devices not listed play at 1.
     pub source_volume: Vec<(String, f32)>,
+    /// Speaker to play on; `None` follows the system's default output.
+    pub output: Option<String>,
+    /// Network use while sending.
+    pub quality: Quality,
+    /// Last known name of each device by "ip:port", so one that has gone
+    /// quiet is still listed by name.
+    pub names: Vec<(String, String)>,
+}
+
+/// Sound quality against network use. The default is the full 48 kHz stereo.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Quality {
+    /// Highest sample rate sent in Hz; 0 = as captured.
+    pub max_rate: u32,
+    pub mono: bool,
+    /// Audio per packet in ms; 0 = by the mode.
+    pub packet_ms: f32,
+}
+
+impl Settings {
+    /// Longest packet the chosen mode plays cleanly, ms.
+    pub fn mode_max_packet(&self) -> f32 {
+        self.mode.max_packet_ms() as f32
+    }
+
+    pub fn name_of(&self, key: &str) -> Option<&str> {
+        self.names.iter().find(|(k, _)| k == key).map(|(_, n)| n.as_str())
+    }
+
+    /// Remember a device's name; true if that changed anything.
+    pub fn remember_name(&mut self, key: &str, name: &str) -> bool {
+        match self.names.iter_mut().find(|(k, _)| k == key) {
+            Some((_, n)) if n == name => false,
+            Some((_, n)) => {
+                *n = name.to_string();
+                true
+            }
+            None => {
+                self.names.push((key.to_string(), name.to_string()));
+                true
+            }
+        }
+    }
 }
 
 impl Default for Settings {
@@ -46,12 +91,16 @@ impl Default for Settings {
             send_to: Vec::new(),
             forward_to: Vec::new(),
             source: Source::System,
+            apps: Vec::new(),
             keep_local: false,
             play_local: true,
             auto_receive: true,
             visual: Visual::Bars,
             beta: true,
             source_volume: Vec::new(),
+            output: None,
+            quality: Quality::default(),
+            names: Vec::new(),
         }
     }
 }
@@ -122,11 +171,24 @@ pub fn parse(text: &str) -> Settings {
             "send_to" if !v.trim().is_empty() => s.send_to.push(v.trim().to_string()),
             "forward_to" if !v.trim().is_empty() => s.forward_to.push(v.trim().to_string()),
             "source" => s.source = source_from_str(v),
+            "app" if !v.trim().is_empty() => s.apps.push(v.trim().to_string()),
             "keep_local" => s.keep_local = flag(v),
             "play_local" => s.play_local = flag(v),
             "auto_receive" => s.auto_receive = flag(v),
             "visual" => s.visual = if v.trim() == "wave" { Visual::Wave } else { Visual::Bars },
             "beta" => s.beta = flag(v),
+            "output" if !v.trim().is_empty() => s.output = Some(v.trim().to_string()),
+            "max_rate" => s.quality.max_rate = v.trim().parse().ok().filter(|r| (8_000..=48_000).contains(r)).unwrap_or(0),
+            "mono" => s.quality.mono = flag(v),
+            "packet_ms" => {
+                s.quality.packet_ms = v.trim().parse::<f32>().ok().filter(|p| (1.0..=40.0).contains(p)).unwrap_or(0.0)
+            }
+            "name_of" => {
+                // "<ip:port> <name>"
+                if let Some((k, n)) = v.trim().split_once(' ') {
+                    s.remember_name(k, n.trim());
+                }
+            }
             "source_volume" => {
                 // "<ip> <volume>"
                 if let Some((ip, vol)) = v.trim().split_once(' ') {
@@ -136,6 +198,11 @@ pub fn parse(text: &str) -> Settings {
                 }
             }
             _ => {}
+        }
+    }
+    if s.apps.is_empty() {
+        if let Source::App { key } = &s.source {
+            s.apps.push(key.clone());
         }
     }
     s
@@ -158,6 +225,9 @@ pub fn format(s: &Settings) -> String {
         o += &format!("forward_to={a}\n");
     }
     o += &format!("source={}\n", one_line(&source_to_str(&s.source)));
+    for a in &s.apps {
+        o += &format!("app={}\n", one_line(a));
+    }
     o += &format!(
         "keep_local={}\nplay_local={}\nauto_receive={}\nvisual={}\nbeta={}\n",
         s.keep_local as u8,
@@ -168,6 +238,13 @@ pub fn format(s: &Settings) -> String {
     );
     for (ip, v) in &s.source_volume {
         o += &format!("source_volume={} {v}\n", one_line(ip));
+    }
+    if let Some(d) = &s.output {
+        o += &format!("output={}\n", one_line(d));
+    }
+    o += &format!("max_rate={}\nmono={}\npacket_ms={}\n", s.quality.max_rate, s.quality.mono as u8, s.quality.packet_ms);
+    for (k, n) in &s.names {
+        o += &format!("name_of={k} {}\n", one_line(n));
     }
     o
 }
@@ -203,12 +280,16 @@ mod tests {
             send_to: vec!["192.168.1.30:47800".into()],
             forward_to: vec![],
             source: Source::App { key: "chrome.exe".into() },
+            apps: vec!["chrome.exe".into(), "spotify.exe".into()],
             keep_local: true,
             play_local: false,
             auto_receive: false,
             visual: Visual::Wave,
             beta: false,
             source_volume: vec![("192.168.1.30".into(), 0.4), ("10.0.0.5".into(), 1.8)],
+            output: Some("Speakers (Realtek)".into()),
+            quality: Quality { max_rate: 24_000, mono: true, packet_ms: 10.0 },
+            names: vec![("192.168.1.30:47800".into(), "ห้องนอน".into())],
         };
         assert_eq!(parse(&format(&s)), s);
     }

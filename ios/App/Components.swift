@@ -131,7 +131,9 @@ struct DeviceRow: View {
                     Text(device.name).font(.system(size: 16, weight: .medium)).foregroundColor(Theme.text).lineLimit(1)
                     HStack(spacing: 6) {
                         Text(device.ip).font(.system(size: 13).monospacedDigit()).foregroundColor(Theme.text2)
-                        if !device.receiving {
+                        if device.offline {
+                            Text("ไม่พบในเครือข่ายตอนนี้").font(.system(size: 13)).foregroundColor(Theme.text3)
+                        } else if !device.receiving {
                             Text("ไม่ได้เปิดรับ").font(.system(size: 13)).foregroundColor(Theme.text3)
                         } else if device.manual {
                             Text("เพิ่มด้วย IP").font(.system(size: 13)).foregroundColor(Theme.text3)
