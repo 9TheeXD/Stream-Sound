@@ -387,7 +387,9 @@ private fun DeviceList(m: UiModel, chosen: MutableList<String>) {
     }
     // Chosen earlier but not around now: still listed so it can be unticked.
     chosen.filter { k -> targets.none { it.addr == k } }.forEach { k ->
-        DeviceRow(k.substringBefore(':'), "ไม่พบในเครือข่ายตอนนี้", C.Text3, true) { m.toggle(chosen, k) }
+        val ip = k.substringBefore(':')
+        val name = m.names[k]
+        DeviceRow(name ?: ip, if (name != null) "$ip · ไม่พบในเครือข่ายตอนนี้" else "ไม่พบในเครือข่ายตอนนี้", C.Text3, true) { m.toggle(chosen, k) }
     }
 }
 

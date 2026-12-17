@@ -128,6 +128,13 @@ class UiModel(private val store: Store) {
             if (ip.isNotEmpty() && v.isFinite()) put(ip, v.coerceIn(0f, MAX_VOLUME))
         }
     }
+    /** Last known name of each device by "ip:port", saved as "ip:port name", for ones that dropped off the network. */
+    val names = mutableStateMapOf<String, String>().apply {
+        for (e in store.strings("names")) {
+            val n = e.substringAfter(' ', "")
+            if (n.isNotEmpty()) put(e.substringBefore(' '), n)
+        }
+    }
     /** Volume to go back to when a muted device is unmuted, by IP. */
     private val sourceUnmute = HashMap<String, Float>()
     var muted by mutableStateOf(store.bool("muted", false))
@@ -164,6 +171,7 @@ class UiModel(private val store: Store) {
                 "autoReceive" to autoReceive,
                 "betaUpdates" to betaUpdates,
                 "sourceVolumes" to sourceVolumes.map { "${it.key} ${it.value}" }.toSet(),
+                "names" to names.map { "${it.key} ${it.value}" }.toSet(),
             )
         )
     }
@@ -221,6 +229,14 @@ class UiModel(private val store: Store) {
             else if (st.underruns > e.first) stutter[st.id] = st.underruns to nowMs
         }
         stutter.keys.retainAll(s.streams.map { it.id }.toSet())
+        var renamed = false
+        for (p in s.peers) {
+            if (!p.manual && p.name.isNotEmpty() && names[p.addr] != p.name) {
+                names[p.addr] = p.name
+                renamed = true
+            }
+        }
+        if (renamed) save()
         engine = s
     }
 

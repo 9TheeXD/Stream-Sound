@@ -102,16 +102,16 @@ struct SettingsView: View {
                         pill("ตรวจสอบอัปเดต")
                     }
                     Button {
-                        model.installUpdate(addSource: true)
+                        model.installUpdate()
                     } label: {
-                        pill("เพิ่มแหล่งใน SideStore")
+                        pill("ดาวน์โหลดจาก GitHub")
                     }
                 }
                 .buttonStyle(PressStyle())
                 .disabled(model.checkingUpdate)
                 RowDivider()
                 SwitchRow(title: "รับเวอร์ชันเบต้าด้วย", subtitle: "ได้ของใหม่ก่อน แต่อาจยังมีจุดที่ไม่เสถียร", isOn: $model.allowBeta)
-                Text("SideStore จะแจ้งและติดตั้งเวอร์ชันหลักให้ รวมถึงต่ออายุแอปทุก 7 วัน")
+                Text("กดไฟล์ StreamSound.ipa บนหน้า GitHub เพื่อดาวน์โหลด แล้วแชร์ไปที่ SideStore เพื่อติดตั้ง")
                     .font(.system(size: 12)).foregroundColor(Theme.text3)
             }
 
