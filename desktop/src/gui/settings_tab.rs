@@ -128,6 +128,13 @@ fn sound_card(app: &mut App, ui: &mut Ui) {
         if let Some(i) = segmented(ui, "packet", &labels, sel, true) {
             q.packet_ms = PACKETS[i].0;
         }
+        // Longer packets are capped by one network frame and by the mode.
+        let rate = if q.max_rate == 0 { 48_000 } else { q.max_rate };
+        let frame_cap = (1472.0 - 24.0) / (if q.mono { 2.0 } else { 4.0 }) * 1000.0 / rate as f32;
+        let real = if q.packet_ms == 0.0 { None } else { Some(q.packet_ms.min(frame_cap).min(app.s.mode_max_packet())) };
+        if let Some(r) = real.filter(|r| *r + 0.05 < q.packet_ms) {
+            hint(ui, &format!("ค่านี้ส่งได้จริงสูงสุด {r:.1} ms (ขนาดแพ็กเก็ตจำกัดตามเครือข่ายและโหมด)"));
+        }
         let kbps = {
             let rate = if q.max_rate == 0 { 48_000 } else { q.max_rate };
             rate * if q.mono { 1 } else { 2 } * 16 / 1000

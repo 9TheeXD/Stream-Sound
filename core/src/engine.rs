@@ -25,6 +25,8 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(3);
 /// No captured audio for this long means the source went quiet (nothing
 /// playing); the next packet tells receivers not to count the gap as a glitch.
 const SENDER_PAUSE: Duration = Duration::from_millis(80);
+/// Digital silence for this long and the sender stops sending until sound returns.
+const SILENCE_GATE: Duration = Duration::from_millis(200);
 /// Largest UDP payload that fits a standard 1500-byte Ethernet/Wi-Fi frame.
 const MAX_DATAGRAM: usize = 1472;
 
@@ -710,6 +712,7 @@ fn run_output(
                 *error.lock() = None; // working again
                 let mut last_beat = 0;
                 let mut last_change = Instant::now();
+                let mut last_check = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     if failed.load(Ordering::Relaxed) {
                         anyhow::bail!("output device changed or was unplugged; reconnecting");
@@ -724,10 +727,14 @@ fn run_output(
                     }
                     // Another speaker was picked, the chosen one came back, or
                     // the system default moved: switch without an error.
-                    let now_want = wanted.read().clone();
-                    let target = pick_output(&host, &now_want).and_then(|d| d.name().ok());
-                    if target != opened {
-                        return Ok(());
+                    // Listing devices is slow on Windows, so look once a second.
+                    if last_check.elapsed() >= Duration::from_secs(1) {
+                        last_check = Instant::now();
+                        let now_want = wanted.read().clone();
+                        let target = pick_output(&host, &now_want).and_then(|d| d.name().ok());
+                        if target != opened {
+                            return Ok(());
+                        }
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -863,6 +870,8 @@ impl Sender {
             resume: true,
             tuning,
             down: None,
+            out_fmt: (0, 0),
+            silent_since: None,
         }));
         let p = packetizer.clone();
         let capture = capture::start(source, CaptureOptions { keep_local }, Box::new(move |d, r, c| p.lock().push(d, r, c)));
@@ -891,6 +900,10 @@ struct Packetizer {
     tuning: Arc<SendTuning>,
     /// Lowers the sample rate when the quality setting asks for it.
     down: Option<(u32, u32, Down)>,
+    /// Rate and channels of the packets being built.
+    out_fmt: (u32, usize),
+    /// Since when the source has delivered nothing but zeros.
+    silent_since: Option<Instant>,
 }
 
 /// Lowers the sample rate by averaging the input over each output sample.
@@ -940,10 +953,26 @@ impl Packetizer {
         }
         self.last_push = Some(now);
         self.scope.push(data, rate, ch);
+        // Nothing playing: stop sending zeros after a moment (the first packet
+        // after is marked as a resume, so the gap is not counted as a glitch).
+        if data.iter().all(|v| *v == 0.0) {
+            let since = *self.silent_since.get_or_insert(now);
+            if now.duration_since(since) > SILENCE_GATE {
+                self.pending.clear();
+                self.resume = true;
+                return;
+            }
+        } else {
+            self.silent_since = None;
+        }
         let mono = self.tuning.mono.load(Ordering::Relaxed);
         let out_ch = if mono { 1 } else { ch.min(2) };
         let cap = self.tuning.rate.load(Ordering::Relaxed);
         let out_rate = if cap >= 8_000 && cap < rate { cap } else { rate };
+        if self.out_fmt != (out_rate, out_ch) {
+            self.out_fmt = (out_rate, out_ch);
+            self.pending.clear(); // old samples have another rate or channel count
+        }
         if out_rate == rate {
             self.down = None;
         } else if self.down.as_ref().map(|d| (d.0, d.1)) != Some((rate, out_rate)) {
@@ -969,7 +998,8 @@ impl Packetizer {
         }
         // Packet length from the setting or the mode, but never bigger than one network frame.
         let set = self.tuning.packet_x10.load(Ordering::Relaxed);
-        let ms = if set > 0 { set as f64 / 10.0 } else { mode_from_u8(self.mode.load(Ordering::Relaxed)).packet_ms() };
+        let mode = mode_from_u8(self.mode.load(Ordering::Relaxed));
+        let ms = if set > 0 { (set as f64 / 10.0).min(mode.max_packet_ms()) } else { mode.packet_ms() };
         let max_frames = (MAX_DATAGRAM - HEADER_LEN) / (out_ch * 2);
         let frames = ((out_rate as f64 * ms / 1000.0).round() as usize).clamp(1, max_frames);
         let per = frames * out_ch;
@@ -1174,5 +1204,51 @@ mod down_tests {
         }
         assert_eq!(out.len(), 2, "3 frames at ratio 1.5 give 2");
         assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-5));
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    /// Low-rate, mono, long packets must still play cleanly in every mode.
+    #[test]
+    fn small_stream_plays_in_every_mode() {
+        for (i, mode) in [Mode::Game, Mode::Balanced, Mode::Music].into_iter().enumerate() {
+            let cfg = |port, mode| EngineConfig { name: "t".into(), audio_port: port, mode, discovery: false, external_output: true };
+            let port = 47910 + i as u16 * 2;
+            let mut rx = Engine::new(cfg(port, mode));
+            rx.start_receiving().unwrap();
+            let mut tx = Engine::new(cfg(port + 1, mode));
+            tx.set_send_quality(SendQuality { max_rate: 24_000, mono: true, packet_ms: 20.0 });
+            tx.start_sending(Source::External, vec![format!("127.0.0.1:{port}").parse().unwrap()], false).unwrap();
+            let chunk: Vec<f32> = (0..240).flat_map(|n| { let v = (n as f32 * 0.1).sin() * 0.5; [v, v] }).collect();
+            let mut out = vec![0.0f32; 240 * 2];
+            let mut heard = false;
+            for _ in 0..400 {
+                tx.push_capture(&chunk, 48_000, 2);
+                thread::sleep(Duration::from_millis(5));
+                rx.render(&mut out, 48_000, 2);
+                heard |= out.iter().any(|v| v.abs() > 0.2);
+            }
+            let st = rx.streams();
+            assert_eq!(st.len(), 1, "{mode:?}: one stream");
+            assert!(heard, "{mode:?}: audio came out");
+            assert_eq!(st[0].lost, 0, "{mode:?}: nothing lost");
+            assert!(st[0].underruns <= 2, "{mode:?}: {} underruns", st[0].underruns);
+        }
+    }
+
+    #[test]
+    fn silence_stops_sending() {
+        let mut tx = Engine::new(EngineConfig { name: "t".into(), audio_port: 47920, mode: Mode::Balanced, discovery: false, external_output: true });
+        tx.start_sending(Source::External, vec!["127.0.0.1:47921".parse().unwrap()], false).unwrap();
+        let zeros = vec![0.0f32; 480];
+        for _ in 0..100 {
+            tx.push_capture(&zeros, 48_000, 2);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // 500 ms of zeros: only the first 200 ms (about 40 packets) may go out.
+        assert!(tx.sender_stats().packets < 60, "{} packets", tx.sender_stats().packets);
     }
 }

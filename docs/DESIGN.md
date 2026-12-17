@@ -85,14 +85,17 @@ the bottom for ~3 s.
 
 ### Settings
 
-0. Desktop (Windows) only, above "เครื่องนี้": "ลำโพงที่เล่นเสียง" dropdown
+1. "โหมดเสียง": three stacked option cards (เกม / สมดุล / ฟังเพลง) with
+   their one-line hint; the selected card has a red border and dot.
+1b. Desktop, between "โหมดเสียง" and "เครื่องนี้": "ลำโพงที่เล่นเสียง" dropdown (Windows only)
    ("ตามระบบ (อัตโนมัติ)" follows the OS default output, also when
    headphones are plugged or removed; or a named device) and "คุณภาพเสียงที่ส่ง":
    max sample rate (เต็ม / 32 / 24 / 16 kHz), ช่องเสียง (สเตอริโอ / โมโน), packet
    length (ตามโหมด / 5 / 10 / 20 ms) and the resulting kbps per device.
-   Lower = less network, fewer Wi-Fi stutters. Applies while sending.
-1. "โหมดเสียง": three stacked option cards (เกม / สมดุล / ฟังเพลง) with
-   their one-line hint; the selected card has a red border and dot.
+   Lower = less network, fewer Wi-Fi stutters. Applies while sending. A packet
+   length above what one network frame or the mode allows (Game: 10 ms) is
+   capped and the real value is shown. A sender also stops sending after 200 ms
+   of digital silence and resumes with the sound.
 2. "เครื่องนี้": editable device name, this device's IPs (tap to copy).
 3. "เพิ่มเครื่องด้วย IP": field + add button, list with remove.
 4. "ทั่วไป": visualizer style แท่งความถี่ (bars) / คลื่นเสียง (waveform) as a

@@ -134,7 +134,10 @@ impl AppRoute {
     fn new(key: &str, keep_local: bool) -> anyhow::Result<AppRoute> {
         cleanup_stale_modules();
         let default_sink = pactl(&["get-default-sink"])?;
-        let sink_name = format!("ssnd_app_{}", std::process::id());
+        // One sink per route, so several apps can be sent at once.
+        static ROUTES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = ROUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sink_name = format!("ssnd_app_{}_{n}", std::process::id());
         let mut modules = vec![pactl(&[
             "load-module",
             "module-null-sink",

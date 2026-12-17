@@ -48,6 +48,15 @@ impl Mode {
         }
     }
 
+    /// Longest packet that mode's receivers play cleanly; Game's tiny buffers
+    /// can't absorb more.
+    pub fn max_packet_ms(self) -> f64 {
+        match self {
+            Mode::Game => 10.0,
+            Mode::Balanced | Mode::Music => 20.0,
+        }
+    }
+
     fn tuning(self) -> Tuning {
         match self {
             Mode::Game => Tuning {

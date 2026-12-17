@@ -55,6 +55,11 @@ pub struct Quality {
 }
 
 impl Settings {
+    /// Longest packet the chosen mode plays cleanly, ms.
+    pub fn mode_max_packet(&self) -> f32 {
+        self.mode.max_packet_ms() as f32
+    }
+
     pub fn name_of(&self, key: &str) -> Option<&str> {
         self.names.iter().find(|(k, _)| k == key).map(|(_, n)| n.as_str())
     }

@@ -64,6 +64,17 @@ pub fn run(key: &str, _opts: &CaptureOptions, sink: SampleSink, stop: &AtomicBoo
         .next()
         .and_then(|p| p.parse().ok())
         .ok_or_else(|| anyhow!("bad app key {key}"))?;
+    // The app may have been restarted since it was picked: find it by name.
+    let exe = key.split('|').next().unwrap_or("").to_lowercase();
+    let pid = list_apps()
+        .iter()
+        .find_map(|i| match &i.source {
+            Source::App { key: k } if k.split('|').next().is_some_and(|e| e.to_lowercase() == exe) => {
+                k.rsplit('|').next().and_then(|p| p.parse().ok())
+            }
+            _ => None,
+        })
+        .unwrap_or(pid);
     run_pid(pid, true, &mut false, sink, stop)
 }
 
