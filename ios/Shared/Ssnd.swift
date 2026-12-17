@@ -34,6 +34,8 @@ final class Ssnd {
     /// Volume for one sender (by IP), 0...2, on top of setVolume.
     func setSourceVolume(_ ip: String, _ v: Float) { ssnd_set_source_volume(h, ip, v) }
     func setMode(_ m: String) { ssnd_set_mode(h, m) }
+    /// Top sample rate in Hz (0 = as captured), mono, packet length in ms (0 = by the mode).
+    func setSendQuality(_ q: SendQuality) { ssnd_set_send_quality(h, UInt32(q.rate), q.mono, Float(q.packetMs)) }
     func setName(_ n: String) { ssnd_set_name(h, n) }
     func setManualPeers(_ ips: [String]) { ssnd_set_manual_peers(h, ips.joined(separator: ",")) }
 
@@ -82,14 +84,30 @@ final class LoopLink {
 }
 
 /// What the app tells the broadcast extension, one line per field.
+/// What the sender may use of the network; all zero/false = full quality.
+struct SendQuality: Equatable {
+    var rate = 0
+    var mono = false
+    var packetMs = 0.0
+
+    var text: String { "\(rate),\(mono ? 1 : 0),\(packetMs)" }
+
+    init() {}
+    init(_ text: String) {
+        let p = text.split(separator: ",").map(String.init)
+        if p.count == 3 { rate = Int(p[0]) ?? 0; mono = p[1] == "1"; packetMs = Double(p[2]) ?? 0 }
+    }
+}
+
 struct BroadcastConfig: Equatable {
     var dests: [String]
     var mode: String
     var name: String
     var stop = false
+    var quality = SendQuality()
 
     func encode() -> String {
-        ["SSNDBC1", dests.joined(separator: ","), mode, name.replacingOccurrences(of: "\n", with: " "), stop ? "stop" : ""]
+        ["SSNDBC1", dests.joined(separator: ","), mode, name.replacingOccurrences(of: "\n", with: " "), stop ? "stop" : "", quality.text]
             .joined(separator: "\n")
     }
 
@@ -98,7 +116,8 @@ struct BroadcastConfig: Equatable {
         let f = s.components(separatedBy: "\n")
         guard f.count >= 4, f[0] == "SSNDBC1" else { return nil }
         let dests = f[1].split(separator: ",").map(String.init).filter { !$0.isEmpty }
-        return BroadcastConfig(dests: dests, mode: f[2], name: f[3], stop: f.count > 4 && f[4] == "stop")
+        return BroadcastConfig(dests: dests, mode: f[2], name: f[3], stop: f.count > 4 && f[4] == "stop",
+                               quality: f.count > 5 ? SendQuality(f[5]) : SendQuality())
     }
 }
 

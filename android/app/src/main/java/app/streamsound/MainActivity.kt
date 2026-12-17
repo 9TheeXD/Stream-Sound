@@ -166,6 +166,7 @@ class MainActivity : ComponentActivity(), Host {
                     Native.setVolume(h, model.effectiveVolume)
                     for ((ip, v) in model.sourceVolumes) Native.setSourceVolume(h, ip, v)
                     Native.setMode(h, model.latencyMode)
+                    Native.setSendQuality(h, model.sendRate, model.sendMono, model.sendPacketMs)
                     lastSend = "-"
                     lastForward = "-"
                     applied = h
@@ -261,6 +262,10 @@ class MainActivity : ComponentActivity(), Host {
 
     override fun setMode(id: String) {
         handle.takeIf { it != 0L }?.let { Native.setMode(it, id) }
+    }
+
+    override fun setQuality(rate: Int, mono: Boolean, packetMs: Float) {
+        handle.takeIf { it != 0L }?.let { Native.setSendQuality(it, rate, mono, packetMs) }
     }
 
     override fun rename(name: String) {

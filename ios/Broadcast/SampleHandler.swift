@@ -32,6 +32,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         engine = e
         link = LoopLink(listen: LoopLink.extensionPort)
+        e.setSendQuality(config.quality)
         if let err = e.startSending(config.dests) {
             note = err
         }
@@ -53,6 +54,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             if c.dests != config.dests { e.setSendDests(c.dests) }
             if c.mode != config.mode { e.setMode(c.mode) }
             if c.name != config.name { e.setName(c.name) }
+            if c.quality != config.quality { e.setSendQuality(c.quality) }
             config = c
             defaults.set(c.encode(), forKey: "config")
         }

@@ -87,10 +87,11 @@ the bottom for ~3 s.
 
 1. "โหมดเสียง": three stacked option cards (เกม / สมดุล / ฟังเพลง) with
    their one-line hint; the selected card has a red border and dot.
-1b. Desktop, between "โหมดเสียง" and "เครื่องนี้": "ลำโพงที่เล่นเสียง" dropdown (Windows only)
-   ("ตามระบบ (อัตโนมัติ)" follows the OS default output, also when
-   headphones are plugged or removed; or a named device) and "คุณภาพเสียงที่ส่ง":
-   max sample rate (เต็ม / 32 / 24 / 16 kHz), ช่องเสียง (สเตอริโอ / โมโน), packet
+1b. Between "โหมดเสียง" and "เครื่องนี้". Windows only: "ลำโพงที่เล่นเสียง"
+   dropdown ("ตามระบบ (อัตโนมัติ)" follows the OS default output, also when
+   headphones are plugged or removed; or a named device). Every platform:
+   "คุณภาพเสียงที่ส่ง" (segmented rows on phones too, saved and applied to the
+   engine; on iOS also passed to the broadcast extension): max sample rate (เต็ม / 32 / 24 / 16 kHz), ช่องเสียง (สเตอริโอ / โมโน), packet
    length (ตามโหมด / 5 / 10 / 20 ms) and the resulting kbps per device.
    Lower = less network, fewer Wi-Fi stutters. Applies while sending. A packet
    length above what one network frame or the mode allows (Game: 10 ms) is

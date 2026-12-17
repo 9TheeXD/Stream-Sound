@@ -18,8 +18,23 @@ struct SettingsView: View {
             ForEach(modes.indices, id: \.self) { i in
                 modeCard(modes[i])
             }
-            Text("คุณภาพเสียงเท่ากันทุกโหมด (ไม่บีบอัด) ต่างกันแค่ความหน่วงกับความทนต่อ Wi‑Fi สะดุด")
+            Text("โหมดต่างกันที่ความหน่วงกับความทนต่อ Wi‑Fi สะดุด ส่วนคุณภาพเสียงที่ส่งปรับได้ด้านล่าง")
                 .font(.system(size: 12)).foregroundColor(Theme.text3).padding(.horizontal, 4)
+
+            SectionTitle(text: "คุณภาพเสียงที่ส่ง")
+            Card {
+                Text("ลดลงเพื่อใช้เน็ตน้อยลงและลดอาการสะดุดบน Wi‑Fi มีผลทันทีขณะส่ง")
+                    .font(.system(size: 13)).foregroundColor(Theme.text2)
+                Text("ความถี่เสียงสูงสุด").font(.system(size: 13)).foregroundColor(Theme.text2)
+                Chips(options: [(0, "เต็ม"), (32_000, "32 kHz"), (24_000, "24 kHz"), (16_000, "16 kHz")], selection: $model.quality.rate)
+                Text("ช่องเสียง").font(.system(size: 13)).foregroundColor(Theme.text2)
+                Chips(options: [(false, "สเตอริโอ"), (true, "โมโน")], selection: $model.quality.mono)
+                Text("ขนาดแพ็กเก็ต (ใหญ่ = แพ็กเก็ตน้อยลง แต่หน่วงเพิ่ม โหมดเกมจำกัด 10 ms)")
+                    .font(.system(size: 13)).foregroundColor(Theme.text2)
+                Chips(options: [(0.0, "ตามโหมด"), (5.0, "5 ms"), (10.0, "10 ms"), (20.0, "20 ms")], selection: $model.quality.packetMs)
+                let kbps = (model.quality.rate == 0 ? 48_000 : model.quality.rate) * (model.quality.mono ? 1 : 2) * 16 / 1000
+                Text("ใช้เน็ตราว \(kbps) kbps ต่อเครื่องปลายทาง").font(.system(size: 12)).foregroundColor(Theme.text3)
+            }
 
             SectionTitle(text: "เครื่องนี้")
             Card {

@@ -9,7 +9,7 @@ use parking_lot::{Mutex, RwLock};
 use ssnd_core::capture::CAPTURE_LATENCY_US;
 use ssnd_core::engine::OUTPUT_LATENCY_US;
 use ssnd_core::proto::DEFAULT_AUDIO_PORT;
-use ssnd_core::{Engine, EngineConfig, Mode, Renderer, Source, Tap};
+use ssnd_core::{Engine, EngineConfig, Mode, Renderer, SendQuality, Source, Tap};
 use std::ffi::{c_char, CStr, CString};
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -336,6 +336,17 @@ pub extern "C" fn ssnd_set_source_volume(h: *const SsndHandle, from: *const c_ch
     guard((), || {
         if let Some(x) = handle(h) {
             x.engine.read().set_source_volume(&from, if v.is_finite() { v } else { 1.0 });
+        }
+    })
+}
+
+/// Network use of what this device sends: top sample rate (0 = as captured),
+/// mono, packet length in ms (0 = by the mode).
+#[no_mangle]
+pub extern "C" fn ssnd_set_send_quality(h: *const SsndHandle, rate: u32, mono: bool, packet_ms: f32) {
+    guard((), || {
+        if let Some(x) = handle(h) {
+            x.engine.read().set_send_quality(SendQuality { max_rate: rate, mono, packet_ms: packet_ms as f64 });
         }
     })
 }

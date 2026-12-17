@@ -84,6 +84,7 @@ final class AppModel: ObservableObject {
     /// Per-sender volume by IP, 0...2 (1 = as sent), remembered across launches.
     @Published private(set) var sourceVolumes: [String: Double]
     @Published var mode: String { didSet { d.set(mode, forKey: "mode"); engine.setMode(mode); pushConfig(force: true) } }
+    @Published var quality: SendQuality { didSet { d.set(quality.text, forKey: "quality"); engine.setSendQuality(quality); pushConfig(force: true) } }
     /// Last known name of each device by IP, for ones that dropped off the network.
     private var deviceNames: [String: String] = UserDefaults.standard.dictionary(forKey: "deviceNames") as? [String: String] ?? [:]
     @Published var sendTargets: Set<String> { didSet { d.set(Array(sendTargets), forKey: "sendTargets"); applyTargets() } }
@@ -113,6 +114,7 @@ final class AppModel: ObservableObject {
         muted = d.bool(forKey: "muted")
         sourceVolumes = d.dictionary(forKey: "sourceVolumes") as? [String: Double] ?? [:]
         self.mode = mode
+        quality = SendQuality(d.string(forKey: "quality") ?? "")
         sendTargets = Set(d.stringArray(forKey: "sendTargets") ?? [])
         forwardTargets = Set(d.stringArray(forKey: "forwardTargets") ?? [])
         manualIPs = d.stringArray(forKey: "manualIPs") ?? []
@@ -124,6 +126,7 @@ final class AppModel: ObservableObject {
         allowBeta = d.object(forKey: "allowBeta") as? Bool ?? true
 
         engine.setManualPeers(manualIPs)
+        engine.setSendQuality(quality)
         applyVolume()
         for (ip, v) in sourceVolumes { engine.setSourceVolume(ip, Float(v)) }
         applyForward()
@@ -372,7 +375,7 @@ final class AppModel: ObservableObject {
 
     /// Keep the broadcast extension up to date with where to send.
     func pushConfig(force: Bool) {
-        let cfg = BroadcastConfig(dests: dests(sendTargets), mode: mode, name: state.name.isEmpty ? UIDevice.current.name : state.name)
+        let cfg = BroadcastConfig(dests: dests(sendTargets), mode: mode, name: state.name.isEmpty ? UIDevice.current.name : state.name, quality: quality)
         let text = cfg.encode()
         if force || text != lastConfigSent || Date().timeIntervalSince(lastConfigAt) > 1 {
             LoopLink.send(text, to: LoopLink.extensionPort)

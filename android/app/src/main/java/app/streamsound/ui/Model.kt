@@ -2,6 +2,7 @@ package app.streamsound.ui
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -82,6 +83,7 @@ interface Host {
     /** Volume for one sending device, by its IP, 0..2. */
     fun setSourceVolume(ip: String, volume: Float)
     fun setMode(id: String)
+    fun setQuality(rate: Int, mono: Boolean, packetMs: Float)
     fun rename(name: String)
     fun copy(text: String)
     fun checkUpdate()
@@ -139,6 +141,10 @@ class UiModel(private val store: Store) {
     private val sourceUnmute = HashMap<String, Float>()
     var muted by mutableStateOf(store.bool("muted", false))
     var latencyMode by mutableStateOf(store.string("latencyMode", "balanced"))
+    /** Network use of what this phone sends: top sample rate (0 = as captured), mono, packet ms (0 = by the mode). */
+    var sendRate by mutableIntStateOf(store.float("sendRate", 0f).toInt())
+    var sendMono by mutableStateOf(store.bool("sendMono", false))
+    var sendPacketMs by mutableFloatStateOf(store.float("sendPacketMs", 0f))
     var visual by mutableStateOf(if (store.string("visual", "bars") == "wave") VizStyle.Wave else VizStyle.Bars)
     var keepScreenOn by mutableStateOf(store.bool("keepScreenOn", true))
     var autoReceive by mutableStateOf(store.bool("autoReceive", true))
@@ -166,6 +172,9 @@ class UiModel(private val store: Store) {
                 "volume" to volume,
                 "muted" to muted,
                 "latencyMode" to latencyMode,
+                "sendRate" to sendRate.toFloat(),
+                "sendMono" to sendMono,
+                "sendPacketMs" to sendPacketMs,
                 "visual" to if (visual == VizStyle.Wave) "wave" else "bars",
                 "keepScreenOn" to keepScreenOn,
                 "autoReceive" to autoReceive,

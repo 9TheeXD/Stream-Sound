@@ -596,6 +596,41 @@ private fun SettingsTab(m: UiModel, host: Host) {
     }
 
     Panel {
+        Title("คุณภาพเสียงที่ส่ง")
+        Hint("ลดลงเพื่อใช้เน็ตน้อยลงและลดอาการสะดุดบน Wi-Fi มีผลทันทีขณะส่ง")
+        Gap(8.dp)
+        val rates = listOf(0 to "เต็ม", 32_000 to "32 kHz", 24_000 to "24 kHz", 16_000 to "16 kHz")
+        val packets = listOf(0f to "ตามโหมด", 5f to "5 ms", 10f to "10 ms", 20f to "20 ms")
+        fun apply() {
+            host.setQuality(m.sendRate, m.sendMono, m.sendPacketMs)
+            m.save()
+        }
+        Hint("ความถี่เสียงสูงสุด")
+        Gap(4.dp)
+        Segmented(rates.map { it.second }, rates.indexOfFirst { it.first == m.sendRate }.coerceAtLeast(0)) {
+            m.sendRate = rates[it].first
+            apply()
+        }
+        Gap(8.dp)
+        Hint("ช่องเสียง")
+        Gap(4.dp)
+        Segmented(listOf("สเตอริโอ", "โมโน"), if (m.sendMono) 1 else 0) {
+            m.sendMono = it == 1
+            apply()
+        }
+        Gap(8.dp)
+        Hint("ขนาดแพ็กเก็ต (ใหญ่ = แพ็กเก็ตน้อยลง แต่หน่วงเพิ่ม โหมดเกมจำกัด 10 ms)")
+        Gap(4.dp)
+        Segmented(packets.map { it.second }, packets.indexOfFirst { it.first == m.sendPacketMs }.coerceAtLeast(0)) {
+            m.sendPacketMs = packets[it].first
+            apply()
+        }
+        Gap(6.dp)
+        val kbps = (if (m.sendRate == 0) 48_000 else m.sendRate) * (if (m.sendMono) 1 else 2) * 16 / 1000
+        Hint("ใช้เน็ตราว $kbps kbps ต่อเครื่องปลายทาง")
+    }
+
+    Panel {
         Title("เครื่องนี้")
         LaunchedEffect(e.name) { if (m.nameInput.isEmpty()) m.nameInput = e.name }
         Gap(8.dp)

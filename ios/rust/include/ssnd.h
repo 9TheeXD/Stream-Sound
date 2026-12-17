@@ -43,6 +43,7 @@ void ssnd_set_volume(const SsndHandle *h, float v);
 // Multiplies on top of ssnd_set_volume; can be set before it starts sending.
 void ssnd_set_source_volume(const SsndHandle *h, const char *from, float v);
 void ssnd_set_mode(const SsndHandle *h, const char *mode);
+void ssnd_set_send_quality(const SsndHandle *h, uint32_t rate, bool mono, float packet_ms);
 void ssnd_set_name(const SsndHandle *h, const char *name);
 void ssnd_set_manual_peers(const SsndHandle *h, const char *ips);
 
