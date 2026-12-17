@@ -119,15 +119,15 @@ pub struct Engine {
     play_local: Arc<AtomicBool>,
     forwarded: Arc<AtomicU64>,
     receiver: Option<Receiver>,
-    sender: Option<Sender>,
+    senders: Vec<Sender>,
     send_dests: Arc<RwLock<Vec<SocketAddr>>>,
     external_output: bool,
     mode: Arc<AtomicU8>,
     /// Speaker to play on; `None` follows the system's default output.
     output_device: Arc<RwLock<Option<String>>>,
-    /// Stream id this device is sending now (0 = none), so audio that comes
-    /// back to us from a loop is recognised and dropped.
-    own_stream: Arc<AtomicU32>,
+    /// Stream ids this device is sending now, so audio that comes back to us
+    /// from a loop is recognised and dropped.
+    own_streams: Arc<RwLock<Vec<u32>>>,
     tuning: Arc<SendTuning>,
 }
 
@@ -168,12 +168,12 @@ impl Engine {
             play_local: Arc::new(AtomicBool::new(true)),
             forwarded: Arc::default(),
             receiver: None,
-            sender: None,
+            senders: Vec::new(),
             send_dests: Arc::default(),
             external_output: cfg.external_output,
             mode: Arc::new(AtomicU8::new(mode_to_u8(cfg.mode))),
             output_device: Arc::default(),
-            own_stream: Arc::default(),
+            own_streams: Arc::default(),
             tuning: Arc::default(),
         }
     }
@@ -234,7 +234,7 @@ impl Engine {
             self.forwarded.clone(),
             !self.external_output,
             self.output_device.clone(),
-            self.own_stream.clone(),
+            self.own_streams.clone(),
         )?);
         self.receiving_flag.store(true, Ordering::Relaxed);
         Ok(())
@@ -316,7 +316,7 @@ impl Engine {
     /// `None` while that side is off.
     pub fn scope(&self, tap: Tap) -> Option<ScopeSnapshot> {
         match tap {
-            Tap::Send => self.sender.as_ref().map(|s| s.packetizer.lock().scope.snapshot()),
+            Tap::Send => self.senders.first().map(|s| s.packetizer.lock().scope.snapshot()),
             Tap::Receive => self.receiver.as_ref().map(|_| self.mixer.lock().scope.snapshot()),
         }
     }
@@ -344,7 +344,7 @@ impl Engine {
 
     /// Feed captured audio when sending from `Source::External`.
     pub fn push_capture(&self, data: &[f32], rate: u32, ch: usize) {
-        if let Some(s) = &self.sender {
+        if let Some(s) = self.senders.first() {
             s.packetizer.lock().push(data, rate, ch);
         }
     }
@@ -352,15 +352,29 @@ impl Engine {
     // ---- sending ---------------------------------------------------------
 
     pub fn start_sending(&mut self, source: Source, dests: Vec<SocketAddr>, keep_local: bool) -> anyhow::Result<()> {
+        self.start_sending_many(vec![source], dests, keep_local)
+    }
+
+    /// Send several sources at once (e.g. a few apps); each is its own
+    /// stream, so receivers mix them and show them one by one.
+    pub fn start_sending_many(&mut self, sources: Vec<Source>, dests: Vec<SocketAddr>, keep_local: bool) -> anyhow::Result<()> {
         self.stop_sending();
         *self.send_dests.write() = dests;
         let me = self.name();
-        let name = match &source {
-            Source::App { key } => format!("{me} · {key}"),
-            Source::Input { name } => format!("{me} · {name}"),
-            _ => me,
-        };
-        self.sender = Some(Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone(), self.own_stream.clone(), self.tuning.clone())?);
+        for source in sources {
+            let name = match &source {
+                Source::App { key } => format!("{me} · {}", key.split('|').next().unwrap_or(key)),
+                Source::Input { name } => format!("{me} · {name}"),
+                _ => me.clone(),
+            };
+            match Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone(), self.own_streams.clone(), self.tuning.clone()) {
+                Ok(s) => self.senders.push(s),
+                Err(e) => {
+                    self.stop_sending();
+                    return Err(e);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -373,20 +387,22 @@ impl Engine {
     }
 
     pub fn stop_sending(&mut self) {
-        self.sender = None;
+        self.senders.clear();
+        self.own_streams.write().clear();
     }
 
     pub fn sender_stats(&self) -> SenderStats {
-        match &self.sender {
-            None => SenderStats::default(),
-            Some(s) => SenderStats {
-                active: true,
-                packets: s.packets.load(Ordering::Relaxed),
-                level: f32::from_bits(s.level.load(Ordering::Relaxed) as u32),
-                error: s.capture.last_error(),
-                capture_ms: capture::CAPTURE_LATENCY_US.load(Ordering::Relaxed) as f64 / 1000.0,
-            },
+        let mut st = SenderStats::default();
+        for s in &self.senders {
+            st.active = true;
+            st.packets += s.packets.load(Ordering::Relaxed);
+            st.level = st.level.max(f32::from_bits(s.level.load(Ordering::Relaxed) as u32));
+            st.error = st.error.or_else(|| s.capture.last_error());
         }
+        if st.active {
+            st.capture_ms = capture::CAPTURE_LATENCY_US.load(Ordering::Relaxed) as f64 / 1000.0;
+        }
+        st
     }
 }
 
@@ -458,7 +474,7 @@ impl Receiver {
         forwarded: Arc<AtomicU64>,
         own_output: bool,
         output_device: Arc<RwLock<Option<String>>>,
-        own_stream: Arc<AtomicU32>,
+        own_streams: Arc<RwLock<Vec<u32>>>,
     ) -> anyhow::Result<Receiver> {
         let sock = udp_socket(port)?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -474,7 +490,7 @@ impl Receiver {
                 // Restart the loop if anything inside ever panics.
                 while !stop.load(Ordering::Relaxed) {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        net_loop(&sock, &mixer, &forward, &play_local, &forwarded, &own_stream, &stop)
+                        net_loop(&sock, &mixer, &forward, &play_local, &forwarded, &own_streams, &stop)
                     }));
                 }
             })?);
@@ -509,7 +525,7 @@ fn net_loop(
     forward: &RwLock<Vec<SocketAddr>>,
     play_local: &AtomicBool,
     forwarded: &AtomicU64,
-    own_stream: &AtomicU32,
+    own_streams: &RwLock<Vec<u32>>,
     stop: &AtomicBool,
 ) {
     let mut seen: HashMap<u32, (Seen, Instant)> = HashMap::new();
@@ -533,7 +549,7 @@ fn net_loop(
         // Our own sound coming back round a loop, or a packet that already
         // reached us by another path (A>B>C and A>C): neither is played or
         // passed on again. This is what stops echoes between devices.
-        if h.stream_id == own_stream.load(Ordering::Relaxed) {
+        if own_streams.read().contains(&h.stream_id) {
             continue;
         }
         if h.kind == KIND_AUDIO {
@@ -821,12 +837,12 @@ impl Sender {
         dests: Arc<RwLock<Vec<SocketAddr>>>,
         keep_local: bool,
         mode: Arc<AtomicU8>,
-        own_stream: Arc<AtomicU32>,
+        own_streams: Arc<RwLock<Vec<u32>>>,
         tuning: Arc<SendTuning>,
     ) -> anyhow::Result<Sender> {
         let sock = udp_socket(0)?;
         let stream_id = random_u32().max(1);
-        own_stream.store(stream_id, Ordering::Relaxed);
+        own_streams.write().push(stream_id);
         sock.set_nonblocking(true)?;
         let packets = Arc::new(AtomicU64::new(0));
         let level = Arc::new(AtomicU64::new(0));

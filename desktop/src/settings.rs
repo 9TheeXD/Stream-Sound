@@ -25,6 +25,8 @@ pub struct Settings {
     pub send_to: Vec<String>,
     pub forward_to: Vec<String>,
     pub source: Source,
+    /// Every app ticked when the source is "apps"; `source` holds the first.
+    pub apps: Vec<String>,
     pub keep_local: bool,
     pub play_local: bool,
     pub auto_receive: bool,
@@ -84,6 +86,7 @@ impl Default for Settings {
             send_to: Vec::new(),
             forward_to: Vec::new(),
             source: Source::System,
+            apps: Vec::new(),
             keep_local: false,
             play_local: true,
             auto_receive: true,
@@ -163,6 +166,7 @@ pub fn parse(text: &str) -> Settings {
             "send_to" if !v.trim().is_empty() => s.send_to.push(v.trim().to_string()),
             "forward_to" if !v.trim().is_empty() => s.forward_to.push(v.trim().to_string()),
             "source" => s.source = source_from_str(v),
+            "app" if !v.trim().is_empty() => s.apps.push(v.trim().to_string()),
             "keep_local" => s.keep_local = flag(v),
             "play_local" => s.play_local = flag(v),
             "auto_receive" => s.auto_receive = flag(v),
@@ -191,6 +195,11 @@ pub fn parse(text: &str) -> Settings {
             _ => {}
         }
     }
+    if s.apps.is_empty() {
+        if let Source::App { key } = &s.source {
+            s.apps.push(key.clone());
+        }
+    }
     s
 }
 
@@ -211,6 +220,9 @@ pub fn format(s: &Settings) -> String {
         o += &format!("forward_to={a}\n");
     }
     o += &format!("source={}\n", one_line(&source_to_str(&s.source)));
+    for a in &s.apps {
+        o += &format!("app={}\n", one_line(a));
+    }
     o += &format!(
         "keep_local={}\nplay_local={}\nauto_receive={}\nvisual={}\nbeta={}\n",
         s.keep_local as u8,
@@ -263,6 +275,7 @@ mod tests {
             send_to: vec!["192.168.1.30:47800".into()],
             forward_to: vec![],
             source: Source::App { key: "chrome.exe".into() },
+            apps: vec!["chrome.exe".into(), "spotify.exe".into()],
             keep_local: true,
             play_local: false,
             auto_receive: false,

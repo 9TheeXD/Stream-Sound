@@ -85,15 +85,19 @@ fn start_sending(app: &mut App) {
         app.toast(t("เลือกเครื่องปลายทางอย่างน้อย 1 เครื่องก่อน"), true);
         return;
     }
-    if matches!(&app.s.source, Source::App { key } if key.is_empty()) {
-        app.toast(t("เลือกแอปที่จะส่งเสียงก่อน"), true);
-        return;
-    }
+    let sources = match &app.s.source {
+        Source::App { .. } if app.s.apps.is_empty() => {
+            app.toast(t("เลือกแอปที่จะส่งเสียงก่อน"), true);
+            return;
+        }
+        Source::App { .. } => app.s.apps.iter().map(|key| Source::App { key: key.clone() }).collect(),
+        other => vec![other.clone()],
+    };
     if matches!(&app.s.source, Source::Input { name } if name.is_empty()) {
         app.toast(t("เลือกอินพุตที่จะส่งก่อน"), true);
         return;
     }
-    if let Err(e) = app.engine.start_sending(app.s.source.clone(), dests, app.s.keep_local) {
+    if let Err(e) = app.engine.start_sending_many(sources, dests, app.s.keep_local) {
         app.toast(friendly_error("เริ่มส่งไม่ได้", &e), true);
     }
 }
@@ -102,6 +106,11 @@ fn start_sending(app: &mut App) {
 fn set_source(app: &mut App, source: Source) {
     if source == app.s.source {
         return;
+    }
+    if let Source::App { key } = &source {
+        if !key.is_empty() && app.s.apps.is_empty() {
+            app.s.apps.push(key.clone());
+        }
     }
     app.s.source = source;
     app.save();
@@ -117,6 +126,7 @@ fn source_card(app: &mut App, ui: &mut Ui) {
     let mut new_source = None;
     let mut refresh = false;
     let mut keep_local_changed = false;
+    let mut toggled_app: Option<String> = None;
     card(ui, |ui| {
         section_title(ui, "แหล่งเสียง");
         ui.add_space(2.0);
@@ -129,13 +139,47 @@ fn source_card(app: &mut App, ui: &mut Ui) {
                 new_source = Some(match k {
                     SourceKind::System => Source::System,
                     SourceKind::Tone => Source::Tone,
-                    SourceKind::App => first.unwrap_or(Source::App { key: String::new() }),
+                    SourceKind::App => Source::App { key: app.s.apps.first().cloned().or_else(|| match first { Some(Source::App { key }) => Some(key), _ => None }).unwrap_or_default() },
                     SourceKind::Input => first.unwrap_or(Source::Input { name: String::new() }),
                 });
             }
         }
         hint(ui, kinds.iter().find(|k| k.0 == cur).map(|k| k.2).unwrap_or(""));
-        if matches!(cur, SourceKind::App | SourceKind::Input) {
+        if cur == SourceKind::App {
+            // Any number of apps, each sent as its own stream.
+            let playing: Vec<SourceInfo> = app.sources.iter().filter(|s| s.kind == SourceKind::App).cloned().collect();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t(format!("เลือก {} แอป", app.s.apps.len()))).size(12.5).color(RED_HI));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    refresh = icon_button(ui, 36.0, refresh_icon).on_hover_text(t("รีเฟรชรายการ")).clicked();
+                });
+            });
+            if playing.is_empty() && app.s.apps.is_empty() {
+                hint(ui, "ยังไม่มีแอปที่กำลังเล่นเสียง เปิดเสียงในแอปแล้วกดรีเฟรช");
+            }
+            for info in &playing {
+                let Source::App { key } = &info.source else { continue };
+                if device_row(ui, short_label(&info.label), "", TEXT2, app.s.apps.contains(key)).clicked() {
+                    toggled_app = Some(key.clone());
+                }
+            }
+            // Ticked earlier but not making sound right now: stays listed so it can be unticked.
+            for key in app.s.apps.iter().filter(|k| !playing.iter().any(|i| matches!(&i.source, Source::App { key: p } if p == *k))) {
+                let name = key.split('|').next().unwrap_or(key);
+                if device_row(ui, name, "ไม่ได้เล่นเสียงอยู่ตอนนี้", TEXT3, true).clicked() {
+                    toggled_app = Some(key.clone());
+                }
+            }
+            ui.add_space(2.0);
+            keep_local_changed = toggle_row(
+                ui,
+                "เล่นเสียงแอปที่เลือกที่เครื่องนี้ด้วย",
+                Some("ปิดไว้ = เสียงแอปดังที่เครื่องปลายทางเท่านั้น"),
+                &mut app.s.keep_local,
+            )
+            .changed();
+        }
+        if cur == SourceKind::Input {
             let items: Vec<SourceInfo> = app.sources.iter().filter(|s| s.kind == cur).cloned().collect();
             let current = items.iter().find(|s| s.source == app.s.source).map(|s| short_label(&s.label).to_string());
             let current = current.unwrap_or_else(|| match &app.s.source {
@@ -166,16 +210,6 @@ fn source_card(app: &mut App, ui: &mut Ui) {
                     });
                 refresh = icon_button(ui, 36.0, refresh_icon).on_hover_text(t("รีเฟรชรายการ")).clicked();
             });
-            if cur == SourceKind::App {
-                ui.add_space(2.0);
-                keep_local_changed = toggle_row(
-                    ui,
-                    "เล่นเสียงแอปนี้ที่เครื่องนี้ด้วย",
-                    Some("ปิดไว้ = เสียงแอปดังที่เครื่องปลายทางเท่านั้น"),
-                    &mut app.s.keep_local,
-                )
-                .changed();
-            }
         }
     });
     if refresh {
@@ -186,6 +220,23 @@ fn source_card(app: &mut App, ui: &mut Ui) {
         app.save();
         if app.engine.sender_stats().active {
             start_sending(app);
+        }
+    }
+    if let Some(k) = toggled_app {
+        match app.s.apps.iter().position(|x| *x == k) {
+            Some(i) => {
+                app.s.apps.remove(i);
+            }
+            None => app.s.apps.push(k),
+        }
+        app.s.source = Source::App { key: app.s.apps.first().cloned().unwrap_or_default() };
+        app.save();
+        if app.engine.sender_stats().active {
+            if app.s.apps.is_empty() {
+                app.engine.stop_sending();
+            } else {
+                start_sending(app);
+            }
         }
     }
     if let Some(s) = new_source {
