@@ -228,7 +228,11 @@ fn targets_card(app: &mut App, ui: &mut Ui) {
         // Chosen earlier but not around right now: still listed so it can be unticked.
         for key in app.s.send_to.iter().filter(|k| !targets.iter().any(|t| &t.key == *k)) {
             let ip = key.split(':').next().unwrap_or(key);
-            if device_row(ui, ip, "ไม่พบในเครือข่ายตอนนี้", TEXT3, true).clicked() {
+            let (name, detail) = match app.s.name_of(key) {
+                Some(n) => (n, format!("{ip} · ไม่พบในเครือข่ายตอนนี้")),
+                None => (ip, "ไม่พบในเครือข่ายตอนนี้".to_string()),
+            };
+            if device_row(ui, name, &detail, TEXT3, true).clicked() {
                 toggled = Some(key.clone());
             }
         }

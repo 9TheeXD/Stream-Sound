@@ -13,6 +13,7 @@ const MODES: [(Mode, &str, &str, &str); 3] = [
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     mode_card(app, ui);
+    sound_card(app, ui);
     device_card(app, ui);
     manual_card(app, ui);
     general_card(app, ui);
@@ -71,6 +72,79 @@ fn mode_option(ui: &mut Ui, name: &str, tag: &str, detail: &str, on: bool) -> eg
     p.galley(pos2(tag_rect.left() + 7.0, tag_rect.center().y - tag_g.size().y / 2.0), tag_g, TEXT2);
     p.galley(pos2(x, y + name_h + 3.0), detail_g, TEXT2);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const RATES: [(u32, &str); 4] = [(0, "เต็ม"), (32_000, "32 kHz"), (24_000, "24 kHz"), (16_000, "16 kHz")];
+const PACKETS: [(f32, &str); 4] = [(0.0, "ตามโหมด"), (5.0, "5 ms"), (10.0, "10 ms"), (20.0, "20 ms")];
+
+/// Where sound plays here, and how much network the sound sent from here uses.
+fn sound_card(app: &mut App, ui: &mut Ui) {
+    let mut out: Option<Option<String>> = None;
+    let mut q = app.s.quality;
+    card(ui, |ui| {
+        if !app.outputs.is_empty() {
+            section_title(ui, "ลำโพงที่เล่นเสียง");
+            hint(ui, "ตามระบบ = เปลี่ยนตามอุปกรณ์เสียงของ Windows เอง เมื่อเสียบหรือถอดหูฟัง");
+            let current = match &app.s.output {
+                None => "ตามระบบ (อัตโนมัติ)".to_string(),
+                Some(n) if app.outputs.contains(n) => n.clone(),
+                Some(n) => format!("{n} (ไม่พบ ใช้ตามระบบ)"),
+            };
+            ui.add_space(4.0);
+            egui::ComboBox::from_id_salt("pick-output")
+                .width(ui.available_width() - 8.0)
+                .selected_text(RichText::new(t(current)).size(15.0))
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(app.s.output.is_none(), t("ตามระบบ (อัตโนมัติ)")).clicked() {
+                        out = Some(None);
+                    }
+                    for n in &app.outputs {
+                        if ui.selectable_label(app.s.output.as_ref() == Some(n), t(n)).clicked() {
+                            out = Some(Some(n.clone()));
+                        }
+                    }
+                });
+            ui.add_space(14.0);
+        }
+        section_title(ui, "คุณภาพเสียงที่ส่ง");
+        hint(ui, "ลดลงเพื่อใช้เน็ตน้อยลงและลดอาการสะดุดบน Wi-Fi มีผลทันทีขณะส่ง");
+        ui.add_space(6.0);
+        ui.label(RichText::new(t("ความถี่เสียงสูงสุด")).size(13.0).color(TEXT2));
+        let labels: Vec<String> = RATES.iter().map(|r| r.1.to_string()).collect();
+        let sel = RATES.iter().position(|r| r.0 == q.max_rate).unwrap_or(0);
+        if let Some(i) = segmented(ui, "rate", &labels, sel, true) {
+            q.max_rate = RATES[i].0;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(t("ช่องเสียง")).size(13.0).color(TEXT2));
+        let labels = vec![t("สเตอริโอ"), t("โมโน")];
+        if let Some(i) = segmented(ui, "mono", &labels, q.mono as usize, true) {
+            q.mono = i == 1;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(t("ขนาดแพ็กเก็ต (ใหญ่ = แพ็กเก็ตน้อยลง แต่หน่วงเพิ่ม)")).size(13.0).color(TEXT2));
+        let labels: Vec<String> = PACKETS.iter().map(|p| p.1.to_string()).collect();
+        let sel = PACKETS.iter().position(|p| p.0 == q.packet_ms).unwrap_or(0);
+        if let Some(i) = segmented(ui, "packet", &labels, sel, true) {
+            q.packet_ms = PACKETS[i].0;
+        }
+        let kbps = {
+            let rate = if q.max_rate == 0 { 48_000 } else { q.max_rate };
+            rate * if q.mono { 1 } else { 2 } * 16 / 1000
+        };
+        ui.add_space(6.0);
+        hint(ui, &format!("ใช้เน็ตราว {kbps} kbps ต่อเครื่องปลายทาง"));
+    });
+    if let Some(o) = out {
+        app.s.output = o.clone();
+        app.engine.set_output_device(o);
+        app.save();
+    }
+    if q != app.s.quality {
+        app.s.quality = q;
+        app.engine.set_send_quality(send_quality(&app.s));
+        app.save();
+    }
 }
 
 fn device_card(app: &mut App, ui: &mut Ui) {
