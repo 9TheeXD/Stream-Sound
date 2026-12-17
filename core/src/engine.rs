@@ -65,6 +65,24 @@ impl Default for EngineConfig {
     }
 }
 
+/// How much network the sender may use. All zero/false = full quality.
+#[derive(Default)]
+struct SendTuning {
+    /// Highest sample rate to send; 0 = as captured.
+    rate: AtomicU32,
+    mono: AtomicBool,
+    /// Audio per packet in 0.1 ms; 0 = from the mode.
+    packet_x10: AtomicU32,
+}
+
+/// Plain-value form of the sender's network settings.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct SendQuality {
+    pub max_rate: u32,
+    pub mono: bool,
+    pub packet_ms: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SenderStats {
     pub active: bool,
@@ -110,6 +128,7 @@ pub struct Engine {
     /// Stream id this device is sending now (0 = none), so audio that comes
     /// back to us from a loop is recognised and dropped.
     own_stream: Arc<AtomicU32>,
+    tuning: Arc<SendTuning>,
 }
 
 fn random_u32() -> u32 {
@@ -155,6 +174,7 @@ impl Engine {
             mode: Arc::new(AtomicU8::new(mode_to_u8(cfg.mode))),
             output_device: Arc::default(),
             own_stream: Arc::default(),
+            tuning: Arc::default(),
         }
     }
 
@@ -166,6 +186,14 @@ impl Engine {
 
     pub fn output_device(&self) -> Option<String> {
         self.output_device.read().clone()
+    }
+
+    /// Trade sound quality for network use while sending (applies at once).
+    /// `max_rate` 0 = as captured; `packet_ms` 0 = chosen by the mode.
+    pub fn set_send_quality(&self, q: SendQuality) {
+        self.tuning.rate.store(q.max_rate, Ordering::Relaxed);
+        self.tuning.mono.store(q.mono, Ordering::Relaxed);
+        self.tuning.packet_x10.store((q.packet_ms.clamp(0.0, 40.0) * 10.0) as u32, Ordering::Relaxed);
     }
 
     /// This device's LAN addresses, the one other devices should use first.
@@ -332,7 +360,7 @@ impl Engine {
             Source::Input { name } => format!("{me} · {name}"),
             _ => me,
         };
-        self.sender = Some(Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone(), self.own_stream.clone())?);
+        self.sender = Some(Sender::start(source, name, self.send_dests.clone(), keep_local, self.mode.clone(), self.own_stream.clone(), self.tuning.clone())?);
         Ok(())
     }
 
@@ -794,6 +822,7 @@ impl Sender {
         keep_local: bool,
         mode: Arc<AtomicU8>,
         own_stream: Arc<AtomicU32>,
+        tuning: Arc<SendTuning>,
     ) -> anyhow::Result<Sender> {
         let sock = udp_socket(0)?;
         let stream_id = random_u32().max(1);
@@ -816,6 +845,8 @@ impl Sender {
             mode,
             last_push: None,
             resume: true,
+            tuning,
+            down: None,
         }));
         let p = packetizer.clone();
         let capture = capture::start(source, CaptureOptions { keep_local }, Box::new(move |d, r, c| p.lock().push(d, r, c)));
@@ -841,6 +872,43 @@ struct Packetizer {
     last_push: Option<Instant>,
     /// Mark the next packet as the first after a pause.
     resume: bool,
+    tuning: Arc<SendTuning>,
+    /// Lowers the sample rate when the quality setting asks for it.
+    down: Option<(u32, u32, Down)>,
+}
+
+/// Lowers the sample rate by averaging the input over each output sample.
+struct Down {
+    step: f64,
+    filled: f64,
+    acc: [f32; 2],
+}
+
+impl Down {
+    fn feed(&mut self, frame: [f32; 2], out: &mut Vec<f32>, ch: usize) {
+        let mut w = 1.0;
+        loop {
+            let room = self.step - self.filled;
+            if w < room {
+                self.acc[0] += frame[0] * w as f32;
+                self.acc[1] += frame[1] * w as f32;
+                self.filled += w;
+                return;
+            }
+            let r = room as f32;
+            let inv = 1.0 / self.step as f32;
+            out.push((self.acc[0] + frame[0] * r) * inv);
+            if ch == 2 {
+                out.push((self.acc[1] + frame[1] * r) * inv);
+            }
+            self.acc = [0.0; 2];
+            self.filled = 0.0;
+            w -= room;
+            if w < 1e-9 {
+                return;
+            }
+        }
+    }
 }
 
 impl Packetizer {
@@ -856,19 +924,41 @@ impl Packetizer {
         }
         self.last_push = Some(now);
         self.scope.push(data, rate, ch);
-        let out_ch = ch.min(2);
+        let mono = self.tuning.mono.load(Ordering::Relaxed);
+        let out_ch = if mono { 1 } else { ch.min(2) };
+        let cap = self.tuning.rate.load(Ordering::Relaxed);
+        let out_rate = if cap >= 8_000 && cap < rate { cap } else { rate };
+        if out_rate == rate {
+            self.down = None;
+        } else if self.down.as_ref().map(|d| (d.0, d.1)) != Some((rate, out_rate)) {
+            self.pending.clear();
+            self.down = Some((rate, out_rate, Down { step: rate as f64 / out_rate as f64, filled: 0.0, acc: [0.0; 2] }));
+        }
         // Keep first two channels (front L/R) for surround sources.
         for frame in data.chunks_exact(ch) {
-            self.pending.extend_from_slice(&frame[..out_ch]);
             self.peak = self.peak.max(frame[0].abs());
+            let f = match (mono, ch) {
+                (true, 1) => [frame[0], frame[0]],
+                (true, _) => {
+                    let m = (frame[0] + frame[1]) * 0.5;
+                    [m, m]
+                }
+                (false, 1) => [frame[0], frame[0]],
+                (false, _) => [frame[0], frame[1]],
+            };
+            match &mut self.down {
+                Some((_, _, d)) => d.feed(f, &mut self.pending, out_ch),
+                None => self.pending.extend_from_slice(&f[..out_ch]),
+            }
         }
-        // Packet length from the mode, but never bigger than one network frame.
-        let ms = mode_from_u8(self.mode.load(Ordering::Relaxed)).packet_ms();
+        // Packet length from the setting or the mode, but never bigger than one network frame.
+        let set = self.tuning.packet_x10.load(Ordering::Relaxed);
+        let ms = if set > 0 { set as f64 / 10.0 } else { mode_from_u8(self.mode.load(Ordering::Relaxed)).packet_ms() };
         let max_frames = (MAX_DATAGRAM - HEADER_LEN) / (out_ch * 2);
-        let frames = ((rate as f64 * ms / 1000.0).round() as usize).clamp(1, max_frames);
+        let frames = ((out_rate as f64 * ms / 1000.0).round() as usize).clamp(1, max_frames);
         let per = frames * out_ch;
         while self.pending.len() >= per {
-            self.send(&self.pending[..per].to_vec(), frames, out_ch, rate);
+            self.send(&self.pending[..per].to_vec(), frames, out_ch, out_rate);
             self.pending.drain(..per);
         }
     }
@@ -1046,5 +1136,27 @@ mod seen_tests {
         assert!(!s.duplicate(11), "late but new");
         assert!(s.duplicate(11));
         assert!(!s.duplicate(u32::MAX), "sender restarted far away");
+    }
+}
+
+#[cfg(test)]
+mod down_tests {
+    use super::*;
+
+    #[test]
+    fn halves_rate_by_averaging() {
+        let mut d = Down { step: 2.0, filled: 0.0, acc: [0.0; 2] };
+        let mut out = Vec::new();
+        for x in [1.0f32, 3.0, 5.0, 7.0] {
+            d.feed([x, x], &mut out, 1);
+        }
+        assert_eq!(out, vec![2.0, 6.0]);
+        let mut d = Down { step: 1.5, filled: 0.0, acc: [0.0; 2] };
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            d.feed([1.0, 1.0], &mut out, 1);
+        }
+        assert_eq!(out.len(), 2, "3 frames at ratio 1.5 give 2");
+        assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-5));
     }
 }
